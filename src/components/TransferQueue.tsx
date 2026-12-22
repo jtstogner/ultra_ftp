@@ -1,0 +1,278 @@
+import { memo, type MouseEvent } from "react";
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  ClipboardCopy,
+  Clock,
+  Folder,
+  Loader2,
+  Trash2,
+} from "lucide-react";
+import type { TransferRecord } from "../types/transfer";
+import { getBaseName } from "../utils/paths";
+import type { ContextMenuItem } from "./ContextMenu";
+import { formatBytes } from "./FilePane";
+
+interface TransferQueueProps {
+  transfers: TransferRecord[];
+  maxConcurrentTransfers: number;
+  onOpenSettings: () => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
+  onClearCompleted: () => void;
+  onCopyText: (text: string) => void;
+}
+
+export const TransferQueue = memo(function TransferQueue({
+  transfers,
+  maxConcurrentTransfers,
+  onOpenSettings,
+  onOpenContextMenu,
+  onClearCompleted,
+  onCopyText,
+}: TransferQueueProps) {
+  const activeCount = transfers.filter(
+    (t) => t.status === "inProgress" || t.status === "preparing",
+  ).length;
+  const queuedCount = transfers.filter((t) => t.status === "queued").length;
+  const hasClearable = transfers.some(
+    (t) => t.status === "completed" || t.status === "failed",
+  );
+
+  function handleRowContextMenu(e: MouseEvent<HTMLDivElement>, item: TransferRecord) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const sourcePath = item.direction === "upload" ? item.localPath : item.remotePath;
+    const destPath = item.direction === "upload" ? item.remotePath : item.localPath;
+
+    onOpenContextMenu(e.clientX, e.clientY, [
+      {
+        id: "copy-src",
+        label: "Copy Source Path",
+        icon: ClipboardCopy,
+        onSelect: () => onCopyText(sourcePath),
+      },
+      {
+        id: "copy-dst",
+        label: "Copy Destination Path",
+        icon: ClipboardCopy,
+        onSelect: () => onCopyText(destPath),
+      },
+      { type: "separator", id: "sep-1" },
+      {
+        id: "clear-completed",
+        label: "Clear Completed",
+        icon: Trash2,
+        disabled: !hasClearable,
+        onSelect: onClearCompleted,
+      },
+    ]);
+  }
+
+  function handleContainerContextMenu(e: MouseEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!hasClearable) return;
+    onOpenContextMenu(e.clientX, e.clientY, [
+      {
+        id: "clear-completed",
+        label: "Clear Completed",
+        icon: Trash2,
+        onSelect: onClearCompleted,
+      },
+    ]);
+  }
+
+  return (
+    <aside className="flex h-full min-h-0 flex-1 flex-col bg-zinc-50 dark:bg-zinc-900/70">
+      <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-1.5 select-none dark:border-zinc-800">
+        <div className="flex items-center gap-2.5">
+          <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+            Transfer Queue
+          </h2>
+          {activeCount > 0 && (
+            <span className="rounded-full bg-blue-600/10 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+              {activeCount} active
+            </span>
+          )}
+          {queuedCount > 0 && (
+            <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+              {queuedCount} queued
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Configure concurrent file transfers"
+            className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 transition hover:bg-zinc-300/70 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700"
+          >
+            Max {maxConcurrentTransfers} parallel
+          </button>
+          {hasClearable && (
+            <button
+              type="button"
+              onClick={onClearCompleted}
+              className="text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            >
+              Clear completed
+            </button>
+          )}
+          <span className="text-[11px] text-zinc-500">{transfers.length} transfers</span>
+        </div>
+      </div>
+
+      <div
+        className="min-h-0 flex-1 overflow-auto"
+        onContextMenu={handleContainerContextMenu}
+      >
+        {transfers.length === 0 ? (
+          <div className="flex h-full items-center justify-center text-xs text-zinc-500 select-none">
+            No transfers yet. Select files or folders (Ctrl/Shift+click for multiple) and
+            click Upload or Download.
+          </div>
+        ) : (
+          <div className="divide-y divide-zinc-200/80 dark:divide-zinc-800/70">
+            {transfers.map((item) => {
+              const pct =
+                item.totalBytes > 0
+                  ? Math.min(100, Math.round((item.transferredBytes / item.totalBytes) * 100))
+                  : item.status === "completed"
+                    ? 100
+                    : 0;
+              const name =
+                item.direction === "upload"
+                  ? getBaseName(item.localPath)
+                  : getBaseName(item.remotePath);
+
+              return (
+                <div
+                  key={item.id}
+                  onContextMenu={(e) => handleRowContextMenu(e, item)}
+                  className="grid grid-cols-[20px_54px_1fr_180px_140px] items-center gap-3 px-3 py-2 text-xs hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40"
+                >
+                  {item.direction === "upload" ? (
+                    <span title="Upload">
+                      <ArrowUpRight className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                    </span>
+                  ) : (
+                    <span title="Download">
+                      <ArrowDownLeft className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    </span>
+                  )}
+
+                  <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-center font-mono text-[10px] font-semibold uppercase text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                    {item.protocol}
+                  </span>
+
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 truncate font-medium text-zinc-800 dark:text-zinc-200">
+                      {item.isDir && (
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+                      )}
+                      <span className="truncate">{name}</span>
+                      {item.filesTotal !== null && (
+                        <span className="shrink-0 rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[9px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                          {item.filesCompleted ?? 0}/{item.filesTotal} files
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-zinc-500">
+                      {item.currentFile
+                        ? item.currentFile
+                        : item.status === "preparing"
+                          ? "Preparing transfer…"
+                          : item.direction === "upload"
+                            ? `${item.localPath} → ${item.remotePath}`
+                            : `${item.remotePath} → ${item.localPath}`}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                      {item.status === "preparing" ? (
+                        <div className="h-full w-1/2 animate-pulse rounded-full bg-sky-500" />
+                      ) : (
+                        <div
+                          className={`h-full w-full origin-left ${
+                            item.status === "failed"
+                              ? "bg-rose-500"
+                              : item.status === "completed"
+                                ? "bg-emerald-500"
+                                : item.status === "queued"
+                                  ? "bg-amber-400"
+                                  : "bg-blue-500"
+                          }`}
+                          style={{ transform: `scaleX(${pct / 100})` }}
+                        />
+                      )}
+                    </div>
+                    <div className="flex justify-between font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                      {item.status === "preparing" ? (
+                        <>
+                          <span>
+                            {item.totalBytes > 0
+                              ? formatBytes(item.totalBytes)
+                              : "Preparing…"}
+                          </span>
+                          <span>—</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            {formatBytes(item.transferredBytes)} /{" "}
+                            {formatBytes(item.totalBytes)}
+                          </span>
+                          <span>{pct}%</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5">
+                    {item.status === "completed" && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Completed
+                      </span>
+                    )}
+                    {item.status === "preparing" && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Preparing
+                      </span>
+                    )}
+                    {item.status === "queued" && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+                        <Clock className="h-3.5 w-3.5" />
+                        Queued
+                      </span>
+                    )}
+                    {item.status === "inProgress" && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Transferring
+                      </span>
+                    )}
+                    {item.status === "failed" && (
+                      <span
+                        title={item.error ?? "Transfer failed"}
+                        className="inline-flex items-center gap-1 truncate text-[11px] text-rose-600 dark:text-rose-400"
+                      >
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        Failed
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+});

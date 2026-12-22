@@ -1,0 +1,363 @@
+import { memo, useEffect, useState, type FormEvent } from "react";
+import {
+  ArrowLeftRight,
+  BookmarkPlus,
+  FolderKey,
+  KeyRound,
+  Loader2,
+  Lock,
+  Plug,
+  Server,
+  Settings,
+  Unplug,
+  X,
+} from "lucide-react";
+import { pickKeyFile } from "../api/tauri";
+import type {
+  ConnectionConfig,
+  Protocol,
+  QuickConnectDraft,
+  SessionInfo,
+  ThemePreference,
+} from "../types/transfer";
+import { ThemeToggle } from "./ThemeToggle";
+
+interface ConnectionBarProps {
+  session: SessionInfo | null;
+  connecting: boolean;
+  error: string | null;
+  theme: ThemePreference;
+  profileCount: number;
+  activeProfileName: string | null;
+  selectedDraft: QuickConnectDraft | null;
+  onThemeChange: (theme: ThemePreference) => void;
+  onOpenManager: () => void;
+  onOpenSettings: () => void;
+  onSaveCurrentAsProfile: (draft: QuickConnectDraft) => void;
+  onDismissError: () => void;
+  onConnect: (config: ConnectionConfig) => Promise<void>;
+  onDisconnect: () => Promise<void>;
+}
+
+type AuthMode = "password" | "privateKey";
+
+export const ConnectionBar = memo(function ConnectionBar({
+  session,
+  connecting,
+  error,
+  theme,
+  profileCount,
+  activeProfileName,
+  selectedDraft,
+  onThemeChange,
+  onOpenManager,
+  onOpenSettings,
+  onSaveCurrentAsProfile,
+  onDismissError,
+  onConnect,
+  onDisconnect,
+}: ConnectionBarProps) {
+  const [protocol, setProtocol] = useState<Protocol>("sftp");
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState("22");
+  const [username, setUsername] = useState("");
+  const [authMode, setAuthMode] = useState<AuthMode>("password");
+  const [password, setPassword] = useState("");
+  const [keyPath, setKeyPath] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+
+  useEffect(() => {
+    if (!selectedDraft) return;
+    setProtocol(selectedDraft.protocol);
+    setHost(selectedDraft.host);
+    setPort(String(selectedDraft.port || 22));
+    setUsername(selectedDraft.username);
+    setAuthMode(selectedDraft.authType);
+    setKeyPath(selectedDraft.keyPath);
+    setPassword("");
+    setPassphrase("");
+  }, [selectedDraft]);
+
+  const isConnected = session !== null;
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (isConnected) {
+      await onDisconnect();
+      return;
+    }
+
+    const parsedPort = Number.parseInt(port, 10);
+    const config: ConnectionConfig = {
+      host: host.trim(),
+      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
+      username: username.trim(),
+      protocol,
+      auth:
+        authMode === "password"
+          ? { type: "password", password }
+          : {
+              type: "privateKey",
+              keyPath: keyPath.trim(),
+              passphrase: passphrase.length > 0 ? passphrase : null,
+            },
+      strictHostKeyChecking: false,
+    };
+
+    await onConnect(config);
+  }
+
+  async function handleBrowseKey() {
+    const selected = await pickKeyFile();
+    if (selected) {
+      setKeyPath(selected);
+    }
+  }
+
+  function handleSaveBookmark() {
+    const parsedPort = Number.parseInt(port, 10);
+    onSaveCurrentAsProfile({
+      protocol,
+      host: host.trim(),
+      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
+      username: username.trim(),
+      authType: authMode,
+      keyPath: keyPath.trim(),
+      initialSecret: authMode === "password" ? password : passphrase,
+    });
+  }
+
+  return (
+    <header className="border-b border-zinc-200 bg-white select-none dark:border-zinc-800 dark:bg-zinc-900">
+      <form
+        onSubmit={handleSubmit}
+        className="flex flex-wrap items-center gap-2 px-3 py-2"
+      >
+        {/* App brand */}
+        <div className="mr-1 flex items-center gap-2 border-r border-zinc-200 pr-2.5 dark:border-zinc-800">
+          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-sm">
+            <ArrowLeftRight className="h-4 w-4" />
+          </div>
+          <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            UltraFTP
+          </span>
+        </div>
+
+        {/* Connection Manager button */}
+        <button
+          type="button"
+          onClick={onOpenManager}
+          title="Open Connection Manager"
+          className="flex h-8 items-center gap-1.5 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-700"
+        >
+          <Server className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+          <span>Sites</span>
+          <span className="rounded-full bg-zinc-200 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-zinc-700 dark:bg-zinc-950 dark:text-zinc-300">
+            {profileCount}
+          </span>
+        </button>
+
+        {/* Protocol */}
+        <select
+          value={protocol}
+          onChange={(e) => setProtocol(e.target.value as Protocol)}
+          disabled={isConnected || connecting}
+          aria-label="Protocol"
+          className="h-8 rounded-md border border-zinc-300 bg-zinc-50 px-2 text-xs font-medium text-zinc-900 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+        >
+          <option value="sftp">SFTP</option>
+          <option value="scp">SCP</option>
+        </select>
+
+        {/* Host */}
+        <input
+          type="text"
+          value={host}
+          onChange={(e) => setHost(e.target.value)}
+          disabled={isConnected || connecting}
+          placeholder="host.example.com"
+          required
+          className="h-8 w-40 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+        />
+
+        {/* Port */}
+        <input
+          type="number"
+          min={1}
+          max={65535}
+          value={port}
+          onChange={(e) => setPort(e.target.value)}
+          disabled={isConnected || connecting}
+          aria-label="Port"
+          className="h-8 w-16 rounded-md border border-zinc-300 bg-zinc-50 px-2 text-xs text-zinc-900 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+        />
+
+        {/* Username */}
+        <input
+          type="text"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          disabled={isConnected || connecting}
+          placeholder="username"
+          required
+          className="h-8 w-24 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+        />
+
+        {/* Auth mode toggle */}
+        <div className="flex h-8 rounded-md border border-zinc-300 bg-zinc-100 p-0.5 dark:border-zinc-700 dark:bg-zinc-950">
+          <button
+            type="button"
+            disabled={isConnected || connecting}
+            onClick={() => setAuthMode("password")}
+            className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+              authMode === "password"
+                ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            } disabled:opacity-50`}
+          >
+            <Lock className="h-3 w-3" />
+            Password
+          </button>
+          <button
+            type="button"
+            disabled={isConnected || connecting}
+            onClick={() => setAuthMode("privateKey")}
+            className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+              authMode === "privateKey"
+                ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            } disabled:opacity-50`}
+          >
+            <KeyRound className="h-3 w-3" />
+            SSH Key
+          </button>
+        </div>
+
+        {/* Auth inputs */}
+        {authMode === "password" ? (
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            disabled={isConnected || connecting}
+            placeholder="password"
+            className="h-8 w-32 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+          />
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={keyPath}
+              onChange={(e) => setKeyPath(e.target.value)}
+              disabled={isConnected || connecting}
+              placeholder="~/.ssh/id_ed25519"
+              required
+              className="h-8 w-36 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+            />
+            <button
+              type="button"
+              disabled={isConnected || connecting}
+              onClick={handleBrowseKey}
+              title="Browse for private key"
+              className="flex h-8 items-center gap-1 rounded-md border border-zinc-300 bg-zinc-50 px-2 text-xs text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <FolderKey className="h-3.5 w-3.5" />
+            </button>
+            <input
+              type="password"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              disabled={isConnected || connecting}
+              placeholder="passphrase (opt)"
+              className="h-8 w-28 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+            />
+          </div>
+        )}
+
+        {/* Connect / Disconnect */}
+        <button
+          type="submit"
+          disabled={connecting}
+          className={`flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium text-white transition disabled:opacity-60 ${
+            isConnected
+              ? "bg-rose-600 hover:bg-rose-500"
+              : "bg-blue-600 hover:bg-blue-500"
+          }`}
+        >
+          {connecting ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Connecting...
+            </>
+          ) : isConnected ? (
+            <>
+              <Unplug className="h-3.5 w-3.5" />
+              Disconnect
+            </>
+          ) : (
+            <>
+              <Plug className="h-3.5 w-3.5" />
+              Connect
+            </>
+          )}
+        </button>
+
+        {/* Save current connection to Connection Manager */}
+        <button
+          type="button"
+          onClick={handleSaveBookmark}
+          disabled={host.trim().length === 0}
+          title="Save current connection to Connection Manager"
+          aria-label="Save current connection"
+          className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-300 bg-zinc-50 text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
+        >
+          <BookmarkPlus className="h-4 w-4" />
+        </button>
+
+        {/* Right group: status pill + theme toggle */}
+        <div className="ml-auto flex items-center gap-2 text-[11px]">
+          {isConnected ? (
+            <span className="inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+              <span className="truncate">
+                {activeProfileName
+                  ? `${activeProfileName} (${session.protocol.toUpperCase()})`
+                  : `${session.protocol.toUpperCase()} · ${session.username}@${session.host}:${session.port}`}
+              </span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-300 bg-zinc-100 px-2.5 py-0.5 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-zinc-400 dark:bg-zinc-600" />
+              Disconnected
+            </span>
+          )}
+          <ThemeToggle theme={theme} onChange={onThemeChange} />
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Settings"
+            aria-label="Settings"
+            className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-300 bg-zinc-50 text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </form>
+
+      {/* Dismissible error banner */}
+      {error && (
+        <div className="flex items-center justify-between gap-3 border-t border-rose-300 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/60 dark:text-rose-200">
+          <span className="truncate">{error}</span>
+          <button
+            type="button"
+            onClick={onDismissError}
+            className="rounded p-0.5 text-rose-600 hover:bg-rose-100 hover:text-rose-900 dark:text-rose-300 dark:hover:bg-rose-900/60 dark:hover:text-white"
+            aria-label="Dismiss error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </header>
+  );
+});
