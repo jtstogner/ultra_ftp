@@ -91,7 +91,40 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri application
+      - name: Check updater signing configuration
+        id: signing
+        shell: bash
+        env:
+          IS_VERSION_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ "$IS_VERSION_TAG" = "true" ] && [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > .tauri-updater-ci.json
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Updater signing enabled; signed updater artifacts and latest.json will be generated."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Building unsigned release without updater artifacts (TAURI_SIGNING_PRIVATE_KEY unset or not a v* tag push)."
+          fi
+
+      - name: Build Tauri application (signed with updater)
+        if: steps.signing.outputs.signed == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ${{ format('UltraFTP {0}', github.ref_name) }}
+          releaseBody: See the assets below to download and install UltraFTP for Linux, Windows, or macOS.
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          args: ${{ matrix.args != '' && format('{0} --config .tauri-updater-ci.json', matrix.args) || '--config .tauri-updater-ci.json' }}
+
+      - name: Build Tauri application (unsigned)
+        if: steps.signing.outputs.signed != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -101,7 +134,13 @@ jobs:
           releaseBody: ${{ startsWith(github.ref, 'refs/tags/v') && 'See the assets below to download and install UltraFTP for Linux, Windows, or macOS.' || '' }}
           releaseDraft: true
           prerelease: false
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+      - name: Clean up updater override config
+        if: always() && steps.signing.outputs.signed == 'true'
+        shell: bash
+        run: rm -f .tauri-updater-ci.json
 
       - name: Upload built installers as workflow artifacts
         if: github.event_name == 'workflow_dispatch'
