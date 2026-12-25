@@ -1372,13 +1372,17 @@ export const FilePane = memo(function FilePane({
   const activeFolderHighlight = hoverFolderPath ?? externalDropFolderPath;
   const showPaneDropOverlay =
     (paneDragOver || externalDropOver) && !activeFolderHighlight;
-  const dropHintLabel = externalDropOver
-    ? side === "remote"
-      ? `Drop to upload to ${getBaseName(currentPath) || "/"}`
-      : "Drop to open folder locally"
-    : side === "remote"
-      ? `Drop to upload to ${getBaseName(currentPath) || "/"}`
-      : `Drop to download to ${getBaseName(currentPath) || "/"}`;
+  const isDisconnectedRemoteDrop =
+    externalDropOver && side === "remote" && !connected;
+  const dropHintLabel = isDisconnectedRemoteDrop
+    ? "Connect to a server to upload dropped files"
+    : externalDropOver
+      ? side === "remote"
+        ? `Drop to upload to ${getBaseName(currentPath) || "/"}`
+        : "Drop to open folder locally"
+      : side === "remote"
+        ? `Drop to upload to ${getBaseName(currentPath) || "/"}`
+        : `Drop to download to ${getBaseName(currentPath) || "/"}`;
 
   return (
     <section
@@ -1611,8 +1615,18 @@ export const FilePane = memo(function FilePane({
           className="pointer-events-none absolute z-20 rounded-[2px] border border-blue-500 bg-blue-500/15 dark:border-blue-400 dark:bg-blue-400/20"
         />
         {showPaneDropOverlay && (
-          <div className="pointer-events-none absolute inset-1.5 z-20 flex items-end justify-center rounded-lg border-2 border-dashed border-blue-500/80 bg-blue-500/5 pb-4 dark:border-blue-400/70 dark:bg-blue-500/10">
-            <span className="rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-md">
+          <div
+            className={`pointer-events-none absolute inset-1.5 z-20 flex items-end justify-center rounded-lg border-2 border-dashed pb-4 ${
+              isDisconnectedRemoteDrop
+                ? "border-amber-500/80 bg-amber-500/5 dark:border-amber-400/70 dark:bg-amber-500/10"
+                : "border-blue-500/80 bg-blue-500/5 dark:border-blue-400/70 dark:bg-blue-500/10"
+            }`}
+          >
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-medium text-white shadow-md ${
+                isDisconnectedRemoteDrop ? "bg-amber-600" : "bg-blue-600"
+              }`}
+            >
               {dropHintLabel}
             </span>
           </div>

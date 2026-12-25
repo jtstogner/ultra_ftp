@@ -42,6 +42,7 @@ import {
   listRemoteDir,
   listTransfers,
   onDeleteProgress,
+  onLinuxOsFileDrop,
   onNativeDragDrop,
   onRemoteEditChanged,
   onTerminalClosed,
@@ -107,7 +108,7 @@ const TerminalDrawer = lazy(() =>
 import { useTheme } from "./hooks/useTheme";
 import { compareDirectories } from "./utils/dirCompare";
 import { pruneSelectedPaths, reconcileFileEntries } from "./utils/fileEntries";
-import { getBaseName, getParentPath, isMacOS, joinPath } from "./utils/paths";
+import { getBaseName, getParentPath, isMacOS, isWindows, joinPath } from "./utils/paths";
 import type {
   AppSettings,
   ConflictPolicy,
@@ -1634,46 +1635,107 @@ export default function App() {
     if (path) void loadRemote(path);
   }, [loadRemote]);
 
-  // Subscribe to OS-level file manager drag-and-drop events.
+  // Subscribe to OS-level file manager drag-and-drop events (with Linux Wayland fallback).
   useEffect(() => {
-    const hitTest = (position: { x: number; y: number }) => {
+    type DropTarget = { side: "local" | "remote"; folderPath: string | null };
+    let lastHover: { target: DropTarget; time: number } | null = null;
+    let lastDrop: { key: string; time: number } | null = null;
+
+    const toCssCoords = (position: { x: number; y: number }) => {
       const dpr = window.devicePixelRatio || 1;
-      const el = document.elementFromPoint(position.x / dpr, position.y / dpr);
-      const paneEl = el?.closest<HTMLElement>("[data-pane]");
-      const side = paneEl?.dataset.pane;
-      if (side !== "local" && side !== "remote") return null;
-      const folderEl = el?.closest<HTMLElement>("[data-drop-folder-path]");
-      const folderPath = folderEl?.dataset.dropFolderPath ?? null;
-      return { side: side as "local" | "remote", folderPath };
+      if (isWindows()) {
+        return { x: position.x / dpr, y: position.y / dpr };
+      }
+      if (
+        dpr > 1 &&
+        (position.x > window.innerWidth || position.y > window.innerHeight)
+      ) {
+        return { x: position.x / dpr, y: position.y / dpr };
+      }
+      return { x: position.x, y: position.y };
     };
 
-    const unlistenPromise = onNativeDragDrop((payload) => {
+    const hitTest = (position: { x: number; y: number }): DropTarget | null => {
+      const { x, y } = toCssCoords(position);
+      const el = document.elementFromPoint(x, y);
+      const paneEl = el?.closest<HTMLElement>("[data-pane]");
+      const side = paneEl?.dataset.pane;
+      if (side === "local" || side === "remote") {
+        const folderEl = el?.closest<HTMLElement>("[data-drop-folder-path]");
+        const folderPath = folderEl?.dataset.dropFolderPath ?? null;
+        return { side, folderPath };
+      }
+
+      // Fallback to pane bounding rects when elementFromPoint misses (borders/headers/overlays).
+      for (const candidate of ["remote", "local"] as const) {
+        const rect = document
+          .querySelector<HTMLElement>(`[data-pane="${candidate}"]`)
+          ?.getBoundingClientRect();
+        if (
+          rect &&
+          x >= rect.left &&
+          x <= rect.right &&
+          y >= rect.top &&
+          y <= rect.bottom
+        ) {
+          return { side: candidate, folderPath: null };
+        }
+      }
+      return null;
+    };
+
+    const handleOsEvent = (payload: {
+      type: string;
+      position?: { x: number; y: number };
+      paths?: string[];
+    }) => {
       if (payload.type === "leave") {
         setExternalDropTarget((prev) => (prev === null ? prev : null));
         return;
       }
 
-      const target = hitTest(payload.position);
+      const pos = payload.position ?? { x: 0, y: 0 };
+      const rawTarget = hitTest(pos);
+
       if (payload.type === "enter" || payload.type === "over") {
-        if (!target || (target.side === "remote" && !sessionRef.current)) {
+        if (!rawTarget) {
           setExternalDropTarget((prev) => (prev === null ? prev : null));
           return;
         }
+        lastHover = { target: rawTarget, time: Date.now() };
         setExternalDropTarget((prev) =>
-          prev?.side === target.side && prev?.folderPath === target.folderPath
+          prev?.side === rawTarget.side && prev?.folderPath === rawTarget.folderPath
             ? prev
-            : target,
+            : rawTarget,
         );
         return;
       }
 
       if (payload.type === "drop") {
         setExternalDropTarget((prev) => (prev === null ? prev : null));
-        if (!target || payload.paths.length === 0) return;
+        const paths = payload.paths ?? [];
+        if (paths.length === 0) return;
+
+        let target = rawTarget;
+        if (
+          (!target || (pos.x === 0 && pos.y === 0)) &&
+          lastHover &&
+          Date.now() - lastHover.time < 1500
+        ) {
+          target = lastHover.target;
+        }
+        if (!target) return;
+
+        const dropKey = `${target.side}|${target.folderPath ?? ""}|${paths.join("\n")}`;
+        const now = Date.now();
+        if (lastDrop && lastDrop.key === dropKey && now - lastDrop.time < 500) {
+          return;
+        }
+        lastDrop = { key: dropKey, time: now };
 
         void (async () => {
           try {
-            const inspected = await inspectLocalPaths(payload.paths);
+            const inspected = await inspectLocalPaths(paths);
             if (inspected.length === 0) return;
 
             if (target.side === "remote") {
@@ -1691,10 +1753,25 @@ export default function App() {
           }
         })();
       }
-    });
+    };
+
+    const preventFileNav = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("dragover", preventFileNav);
+    window.addEventListener("drop", preventFileNav);
+
+    const unlistenNativePromise = onNativeDragDrop(handleOsEvent);
+    const unlistenLinuxPromise = onLinuxOsFileDrop(handleOsEvent);
 
     return () => {
-      unlistenPromise.then((unlisten) => unlisten());
+      window.removeEventListener("dragover", preventFileNav);
+      window.removeEventListener("drop", preventFileNav);
+      unlistenNativePromise.then((unlisten) => unlisten());
+      unlistenLinuxPromise.then((unlisten) => unlisten());
     };
   }, [handleUpload, loadLocal]);
 

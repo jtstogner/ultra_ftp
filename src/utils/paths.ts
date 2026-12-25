@@ -3,6 +3,11 @@ export function isMacOS(): boolean {
   return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 }
 
+export function isWindows(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Win/i.test(navigator.platform || navigator.userAgent);
+}
+
 export function isWindowsPath(path: string): boolean {
   return (
     /^[A-Za-z]:([\\/]|$)/.test(path) ||

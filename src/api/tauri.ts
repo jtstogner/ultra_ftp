@@ -405,6 +405,43 @@ export function onNativeDragDrop(
   });
 }
 
+export async function onLinuxOsFileDrop(
+  handler: (payload: DragDropEvent) => void,
+): Promise<UnlistenFn> {
+  const unlistenOver = await listen<{ position: { x: number; y: number } }>(
+    "os-file-drop://over",
+    (event) => {
+      handler({
+        type: "over",
+        position: event.payload.position as DragDropEvent extends { position: infer P }
+          ? P
+          : never,
+      });
+    },
+  );
+  const unlistenDrop = await listen<{
+    paths: string[];
+    position: { x: number; y: number };
+  }>("os-file-drop://drop", (event) => {
+    handler({
+      type: "drop",
+      paths: event.payload.paths,
+      position: event.payload.position as DragDropEvent extends { position: infer P }
+        ? P
+        : never,
+    });
+  });
+  const unlistenLeave = await listen("os-file-drop://leave", () => {
+    handler({ type: "leave" });
+  });
+
+  return () => {
+    unlistenOver();
+    unlistenDrop();
+    unlistenLeave();
+  };
+}
+
 export async function readClipboardText(): Promise<string> {
   try {
     return await invoke<string>("read_clipboard_text");
