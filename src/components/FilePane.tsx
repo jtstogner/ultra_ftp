@@ -6,18 +6,23 @@ import {
   useRef,
   useState,
   type DragEvent,
-  type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   Copy,
+  Eye,
   File,
   FilePenLine,
+  Filter,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -26,21 +31,36 @@ import {
   Pencil,
   RefreshCw,
   ServerOff,
+  Shield,
   Trash2,
+  X,
 } from "lucide-react";
 import type { FileEntry } from "../types/transfer";
+import type { DirCompareStatus } from "../utils/dirCompare";
+import {
+  createNavHistory,
+  filterEntries,
+  sortEntries,
+  type NavHistory,
+  type SortDir,
+  type SortField,
+} from "../utils/paneHelpers";
 import { getBaseName, getParentPath, isRootPath } from "../utils/paths";
 import type { ContextMenuItem } from "./ContextMenu";
+import { PathBreadcrumbs } from "./PathBreadcrumbs";
 
 export interface InternalDragPayload {
   side: "local" | "remote";
   entries: FileEntry[];
 }
 
+export type ArchiveFormat = "tar.gz" | "zip";
+
 interface FilePaneProps {
   title: string;
   side: "local" | "remote";
   currentPath: string;
+  sessionKey?: string | null;
   entries: FileEntry[];
   selectedPaths: string[];
   loading: boolean;
@@ -50,6 +70,7 @@ interface FilePaneProps {
   activeDrag: InternalDragPayload | null;
   externalDropOver: boolean;
   externalDropFolderPath: string | null;
+  compareMap?: Map<string, DirCompareStatus>;
   onDragStartEntries: (payload: InternalDragPayload) => void;
   onDragEndEntries: () => void;
   onDropEntries: (payload: InternalDragPayload, targetFolderPath: string | null) => void;
@@ -58,6 +79,10 @@ interface FilePaneProps {
   onSelectPaths: (paths: string[]) => void;
   onTransfer: (entries: FileEntry[]) => void;
   onEditRemoteFile?: (entry: FileEntry) => void;
+  onQuickPreview?: (entry: FileEntry) => void;
+  onRequestPermissions?: (entry: FileEntry) => void;
+  onRequestCompress?: (entries: FileEntry[], format: ArchiveFormat) => void;
+  onRequestExtract?: (entry: FileEntry) => void;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
   onRequestNewFolder: () => void;
   onRequestRename: (entry: FileEntry) => void;
@@ -66,6 +91,48 @@ interface FilePaneProps {
   liveSync?: boolean;
   onToggleLiveSync?: () => void;
 }
+
+const ARCHIVE_EXT_RE = /\.(tar\.gz|tgz|tar|zip)$/i;
+
+export function isArchiveName(name: string): boolean {
+  return ARCHIVE_EXT_RE.test(name);
+}
+
+const COMPARE_BADGE_META: Record<
+  Exclude<DirCompareStatus, "same">,
+  { dotClass: string; badgeClass: string; shortLabel: string; title: string }
+> = {
+  localOnly: {
+    dotClass: "bg-blue-500 dark:bg-blue-400",
+    badgeClass: "bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300",
+    shortLabel: "Local",
+    title: "Exists only in local folder",
+  },
+  remoteOnly: {
+    dotClass: "bg-purple-500 dark:bg-purple-400",
+    badgeClass: "bg-purple-600/10 text-purple-700 dark:bg-purple-500/15 dark:text-purple-300",
+    shortLabel: "Remote",
+    title: "Exists only in remote folder",
+  },
+  localNewer: {
+    dotClass: "bg-emerald-500 dark:bg-emerald-400",
+    badgeClass: "bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300",
+    shortLabel: "Newer",
+    title: "Local file is newer",
+  },
+  remoteNewer: {
+    dotClass: "bg-amber-500 dark:bg-amber-400",
+    badgeClass: "bg-amber-500/15 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300",
+    shortLabel: "Newer",
+    title: "Remote file is newer",
+  },
+  sizeDiff: {
+    dotClass: "bg-rose-500 dark:bg-rose-400",
+    badgeClass: "bg-rose-600/10 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300",
+    shortLabel: "Diff",
+    title: "File size differs",
+  },
+};
 
 export function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -186,6 +253,7 @@ interface FileRowProps {
   isSelected: boolean;
   isDropTarget: boolean;
   connected: boolean;
+  compareStatus?: DirCompareStatus;
   onRowClick: (e: MouseEvent<HTMLTableRowElement>, entry: FileEntry) => void;
   onRowDoubleClick: (entry: FileEntry) => void;
   onRowContextMenu: (e: MouseEvent<HTMLTableRowElement>, entry: FileEntry) => void;
@@ -201,6 +269,7 @@ const FileRow = memo(function FileRow({
   isSelected,
   isDropTarget,
   connected,
+  compareStatus,
   onRowClick,
   onRowDoubleClick,
   onRowContextMenu,
@@ -210,6 +279,11 @@ const FileRow = memo(function FileRow({
   onFolderDragLeave,
   onFolderDrop,
 }: FileRowProps) {
+  const diffMeta =
+    compareStatus && compareStatus !== "same"
+      ? COMPARE_BADGE_META[compareStatus]
+      : null;
+
   return (
     <tr
       data-entry-path={entry.path}
@@ -246,6 +320,15 @@ const FileRow = memo(function FileRow({
             <File className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
           )}
           <span className="truncate font-medium">{entry.name}</span>
+          {diffMeta && (
+            <span
+              title={diffMeta.title}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-medium leading-none ${diffMeta.badgeClass}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${diffMeta.dotClass}`} />
+              {diffMeta.shortLabel}
+            </span>
+          )}
         </div>
       </td>
       <td className="px-3 py-1.5 text-right font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -265,6 +348,7 @@ export const FilePane = memo(function FilePane({
   title,
   side,
   currentPath,
+  sessionKey = null,
   entries,
   selectedPaths,
   loading,
@@ -274,6 +358,7 @@ export const FilePane = memo(function FilePane({
   activeDrag,
   externalDropOver,
   externalDropFolderPath,
+  compareMap,
   onDragStartEntries,
   onDragEndEntries,
   onDropEntries,
@@ -282,6 +367,10 @@ export const FilePane = memo(function FilePane({
   onSelectPaths,
   onTransfer,
   onEditRemoteFile,
+  onQuickPreview,
+  onRequestPermissions,
+  onRequestCompress,
+  onRequestExtract,
   onOpenContextMenu,
   onRequestNewFolder,
   onRequestRename,
@@ -290,19 +379,62 @@ export const FilePane = memo(function FilePane({
   liveSync,
   onToggleLiveSync,
 }: FilePaneProps) {
-  const [pathInput, setPathInput] = useState(currentPath);
+  const [sortBy, setSortBy] = useState<SortField>("name");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showHidden, setShowHidden] = useState(true);
+  const [navState, setNavState] = useState({ canBack: false, canForward: false });
+
   const [paneDragOver, setPaneDragOver] = useState(false);
   const [hoverFolderPath, setHoverFolderPath] = useState<string | null>(null);
   const anchorPathRef = useRef<string | null>(null);
+  const focusPathRef = useRef<string | null>(null);
   const dragGhostRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const marqueeRef = useRef<HTMLDivElement | null>(null);
   const suppressNextClickRef = useRef(false);
   const marqueeCleanupRef = useRef<(() => void) | null>(null);
 
+  const historyRef = useRef<NavHistory>(createNavHistory());
+  const skipHistoryPushRef = useRef(false);
+  const prevSessionKeyRef = useRef<string | null>(sessionKey);
+
   useEffect(() => {
-    setPathInput(currentPath);
-  }, [currentPath]);
+    if (prevSessionKeyRef.current !== sessionKey) {
+      prevSessionKeyRef.current = sessionKey;
+      historyRef.current.reset(currentPath || undefined);
+      setNavState({
+        canBack: historyRef.current.canBack(),
+        canForward: historyRef.current.canForward(),
+      });
+      setFilterQuery("");
+      setFilterOpen(false);
+      anchorPathRef.current = null;
+      focusPathRef.current = null;
+    }
+  }, [sessionKey, currentPath]);
+
+  useEffect(() => {
+    const history = historyRef.current;
+    if (!connected || !currentPath) {
+      if (!connected) {
+        history.reset();
+        setNavState({ canBack: false, canForward: false });
+      }
+      return;
+    }
+    if (skipHistoryPushRef.current) {
+      skipHistoryPushRef.current = false;
+    } else {
+      history.push(currentPath);
+    }
+    setNavState({
+      canBack: history.canBack(),
+      canForward: history.canForward(),
+    });
+  }, [currentPath, connected]);
 
   useEffect(() => {
     if (!activeDrag) {
@@ -324,10 +456,15 @@ export const FilePane = memo(function FilePane({
     };
   }, []);
 
+  const displayedEntries = useMemo(() => {
+    const filtered = filterEntries(entries, filterQuery, showHidden);
+    return sortEntries(filtered, sortBy, sortDir);
+  }, [entries, filterQuery, showHidden, sortBy, sortDir]);
+
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const selectedEntries = useMemo(
-    () => entries.filter((e) => selectedSet.has(e.path)),
-    [entries, selectedSet],
+    () => displayedEntries.filter((e) => selectedSet.has(e.path)),
+    [displayedEntries, selectedSet],
   );
   const singleSelected = selectedEntries.length === 1 ? selectedEntries[0] : null;
   const canTransfer = connected && !transferDisabled && selectedEntries.length > 0;
@@ -340,7 +477,7 @@ export const FilePane = memo(function FilePane({
     Boolean(onEditRemoteFile);
 
   // Refs keep memoized FileRow handlers stable while always reading the latest state.
-  const entriesRef = useRef(entries);
+  const entriesRef = useRef(displayedEntries);
   const selectedPathsRef = useRef(selectedPaths);
   const selectedSetRef = useRef(selectedSet);
   const selectedEntriesRef = useRef(selectedEntries);
@@ -358,6 +495,10 @@ export const FilePane = memo(function FilePane({
     onSelectPaths,
     onTransfer,
     onEditRemoteFile,
+    onQuickPreview,
+    onRequestPermissions,
+    onRequestCompress,
+    onRequestExtract,
     onOpenContextMenu,
     onRequestNewFolder,
     onRequestRename,
@@ -365,7 +506,7 @@ export const FilePane = memo(function FilePane({
     onCopyText,
   });
 
-  entriesRef.current = entries;
+  entriesRef.current = displayedEntries;
   selectedPathsRef.current = selectedPaths;
   selectedSetRef.current = selectedSet;
   selectedEntriesRef.current = selectedEntries;
@@ -383,6 +524,10 @@ export const FilePane = memo(function FilePane({
     onSelectPaths,
     onTransfer,
     onEditRemoteFile,
+    onQuickPreview,
+    onRequestPermissions,
+    onRequestCompress,
+    onRequestExtract,
     onOpenContextMenu,
     onRequestNewFolder,
     onRequestRename,
@@ -390,14 +535,64 @@ export const FilePane = memo(function FilePane({
     onCopyText,
   };
 
-  function handlePathSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!connected) return;
-    const trimmed = pathInput.trim();
-    if (trimmed.length > 0) {
-      onNavigate(trimmed);
+  const handleSort = useCallback((field: SortField) => {
+    setSortBy((prevField) => {
+      if (prevField === field) {
+        setSortDir((prevDir) => (prevDir === "asc" ? "desc" : "asc"));
+        return prevField;
+      }
+      setSortDir(field === "name" ? "asc" : "desc");
+      return field;
+    });
+  }, []);
+
+  const handleBack = useCallback(() => {
+    if (!connectedRef.current) return;
+    const target = historyRef.current.back();
+    if (target) {
+      skipHistoryPushRef.current = true;
+      setNavState({
+        canBack: historyRef.current.canBack(),
+        canForward: historyRef.current.canForward(),
+      });
+      callbacksRef.current.onNavigate(target);
     }
-  }
+  }, []);
+
+  const handleForward = useCallback(() => {
+    if (!connectedRef.current) return;
+    const target = historyRef.current.forward();
+    if (target) {
+      skipHistoryPushRef.current = true;
+      setNavState({
+        canBack: historyRef.current.canBack(),
+        canForward: historyRef.current.canForward(),
+      });
+      callbacksRef.current.onNavigate(target);
+    }
+  }, []);
+
+  const toggleFilterBar = useCallback(() => {
+    setFilterOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        requestAnimationFrame(() => filterInputRef.current?.focus());
+      } else {
+        setFilterQuery("");
+      }
+      return next;
+    });
+  }, []);
+
+  const scrollRowIntoView = useCallback((path: string) => {
+    const container = bodyRef.current;
+    if (!container) return;
+    const escaped = CSS.escape ? CSS.escape(path) : path.replace(/"/g, '\\"');
+    const row = container.querySelector<HTMLTableRowElement>(
+      `tr[data-entry-path="${escaped}"]`,
+    );
+    row?.scrollIntoView({ block: "nearest" });
+  }, []);
 
   const handleRowClick = useCallback(
     (e: MouseEvent<HTMLTableRowElement>, entry: FileEntry) => {
@@ -429,11 +624,13 @@ export const FilePane = memo(function FilePane({
           next.add(entry.path);
         }
         anchorPathRef.current = entry.path;
+        focusPathRef.current = entry.path;
         callbacksRef.current.onSelectPaths(Array.from(next));
         return;
       }
 
       anchorPathRef.current = entry.path;
+      focusPathRef.current = entry.path;
       callbacksRef.current.onSelectPaths([entry.path]);
     },
     [],
@@ -598,7 +795,7 @@ export const FilePane = memo(function FilePane({
       }
 
       if (isBulk) {
-        cbs.onOpenContextMenu(e.clientX, e.clientY, [
+        const bulkItems: ContextMenuItem[] = [
           {
             id: "bulk-transfer",
             label:
@@ -609,6 +806,30 @@ export const FilePane = memo(function FilePane({
             disabled: !isConnected || isTransferDisabled,
             onSelect: () => cbs.onTransfer(currentSelected),
           },
+        ];
+
+        if (side === "remote" && cbs.onRequestCompress) {
+          const compressFn = cbs.onRequestCompress;
+          bulkItems.push(
+            { type: "separator", id: "sep-bulk-compress" },
+            {
+              id: "bulk-compress-targz",
+              label: `Compress ${currentSelected.length} Items (.tar.gz)…`,
+              icon: Archive,
+              disabled: !isConnected,
+              onSelect: () => compressFn(currentSelected, "tar.gz"),
+            },
+            {
+              id: "bulk-compress-zip",
+              label: `Compress ${currentSelected.length} Items (.zip)…`,
+              icon: Archive,
+              disabled: !isConnected,
+              onSelect: () => compressFn(currentSelected, "zip"),
+            },
+          );
+        }
+
+        bulkItems.push(
           { type: "separator", id: "sep-bulk-1" },
           {
             id: "bulk-delete",
@@ -631,7 +852,8 @@ export const FilePane = memo(function FilePane({
             icon: RefreshCw,
             onSelect: cbs.onRefresh,
           },
-        ]);
+        );
+        cbs.onOpenContextMenu(e.clientX, e.clientY, bulkItems);
         return;
       }
 
@@ -657,6 +879,16 @@ export const FilePane = memo(function FilePane({
           },
         );
       } else {
+        if (cbs.onQuickPreview) {
+          const previewFn = cbs.onQuickPreview;
+          items.push({
+            id: "quick-preview",
+            label: "Quick Preview",
+            icon: Eye,
+            shortcut: "Space",
+            onSelect: () => previewFn(entry),
+          });
+        }
         if (side === "remote" && cbs.onEditRemoteFile) {
           const editFn = cbs.onEditRemoteFile;
           items.push({
@@ -676,6 +908,49 @@ export const FilePane = memo(function FilePane({
         });
       }
 
+      if (side === "remote" && (cbs.onRequestPermissions || cbs.onRequestCompress || cbs.onRequestExtract)) {
+        items.push({ type: "separator", id: "sep-remote-tools" });
+        if (cbs.onRequestPermissions) {
+          const permFn = cbs.onRequestPermissions;
+          items.push({
+            id: "permissions",
+            label: "Permissions…",
+            icon: Shield,
+            disabled: !isConnected,
+            onSelect: () => permFn(entry),
+          });
+        }
+        if (cbs.onRequestCompress) {
+          const compressFn = cbs.onRequestCompress;
+          items.push(
+            {
+              id: "compress-targz",
+              label: "Compress (.tar.gz)…",
+              icon: Archive,
+              disabled: !isConnected,
+              onSelect: () => compressFn([entry], "tar.gz"),
+            },
+            {
+              id: "compress-zip",
+              label: "Compress (.zip)…",
+              icon: Archive,
+              disabled: !isConnected,
+              onSelect: () => compressFn([entry], "zip"),
+            },
+          );
+        }
+        if (!entry.isDir && isArchiveName(entry.name) && cbs.onRequestExtract) {
+          const extractFn = cbs.onRequestExtract;
+          items.push({
+            id: "extract-archive",
+            label: "Extract Archive",
+            icon: ArchiveRestore,
+            disabled: !isConnected,
+            onSelect: () => extractFn(entry),
+          });
+        }
+      }
+
       items.push(
         { type: "separator", id: "sep-1" },
         {
@@ -688,6 +963,7 @@ export const FilePane = memo(function FilePane({
           id: "rename",
           label: "Rename…",
           icon: Pencil,
+          shortcut: "F2",
           onSelect: () => cbs.onRequestRename(entry),
         },
         {
@@ -714,6 +990,7 @@ export const FilePane = memo(function FilePane({
           id: "refresh",
           label: "Refresh",
           icon: RefreshCw,
+          shortcut: "F5",
           onSelect: cbs.onRefresh,
         },
       );
@@ -969,6 +1246,47 @@ export const FilePane = memo(function FilePane({
     const target = e.target as HTMLElement | null;
     if (target?.closest("input, textarea, select")) return;
 
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      if (!filterOpen) {
+        setFilterOpen(true);
+      }
+      requestAnimationFrame(() => filterInputRef.current?.focus());
+      return;
+    }
+
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const otherSide = side === "local" ? "remote" : "local";
+      const otherBody = document.querySelector<HTMLElement>(
+        `[data-pane="${otherSide}"] [data-pane-body="true"]`,
+      );
+      if (otherBody) {
+        e.preventDefault();
+        otherBody.focus();
+      }
+      return;
+    }
+
+    if (e.key === "F5") {
+      e.preventDefault();
+      onRefresh();
+      return;
+    }
+
+    if (e.key === "F2" && singleSelected) {
+      e.preventDefault();
+      onRequestRename(singleSelected);
+      return;
+    }
+
+    if (e.altKey && e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!isRootPath(currentPath, side)) {
+        onNavigate(getParentPath(currentPath, side));
+      }
+      return;
+    }
+
     if (
       (e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) &&
       selectedEntries.length > 0
@@ -978,9 +1296,76 @@ export const FilePane = memo(function FilePane({
       return;
     }
 
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && entries.length > 0) {
+    if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      onSelectPaths(entries.map((item) => item.path));
+      if (!isRootPath(currentPath, side)) {
+        onNavigate(getParentPath(currentPath, side));
+      }
+      return;
+    }
+
+    if (e.key === " " && singleSelected && !singleSelected.isDir && onQuickPreview) {
+      e.preventDefault();
+      onQuickPreview(singleSelected);
+      return;
+    }
+
+    if (e.key === "Enter" && selectedEntries.length > 0) {
+      e.preventDefault();
+      if (singleSelected && singleSelected.isDir) {
+        onNavigate(singleSelected.path);
+      } else if (!transferDisabled) {
+        onTransfer(selectedEntries);
+      }
+      return;
+    }
+
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (displayedEntries.length === 0) return;
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const currentFocus =
+        focusPathRef.current ??
+        anchorPathRef.current ??
+        selectedPaths[selectedPaths.length - 1] ??
+        null;
+      let idx = currentFocus
+        ? displayedEntries.findIndex((item) => item.path === currentFocus)
+        : -1;
+      if (idx < 0) {
+        idx = delta > 0 ? 0 : displayedEntries.length - 1;
+      } else {
+        idx = Math.max(0, Math.min(displayedEntries.length - 1, idx + delta));
+      }
+      const nextEntry = displayedEntries[idx];
+      focusPathRef.current = nextEntry.path;
+
+      if (e.shiftKey && anchorPathRef.current) {
+        const anchorIdx = displayedEntries.findIndex(
+          (item) => item.path === anchorPathRef.current,
+        );
+        if (anchorIdx >= 0) {
+          const [start, end] =
+            anchorIdx <= idx ? [anchorIdx, idx] : [idx, anchorIdx];
+          onSelectPaths(displayedEntries.slice(start, end + 1).map((item) => item.path));
+          scrollRowIntoView(nextEntry.path);
+          return;
+        }
+      }
+
+      anchorPathRef.current = nextEntry.path;
+      onSelectPaths([nextEntry.path]);
+      scrollRowIntoView(nextEntry.path);
+      return;
+    }
+
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      e.key.toLowerCase() === "a" &&
+      displayedEntries.length > 0
+    ) {
+      e.preventDefault();
+      onSelectPaths(displayedEntries.map((item) => item.path));
     }
   }
 
@@ -1056,18 +1441,53 @@ export const FilePane = memo(function FilePane({
           </button>
         )}
 
-        <form onSubmit={handlePathSubmit} className="min-w-0 flex-1">
-          <input
-            type="text"
-            value={pathInput}
-            onChange={(e) => setPathInput(e.target.value)}
+        <div className="min-w-0 flex-1">
+          <PathBreadcrumbs
+            path={currentPath}
+            side={side}
             disabled={!connected}
+            canBack={connected && navState.canBack}
+            canForward={connected && navState.canForward}
+            onBack={handleBack}
+            onForward={handleForward}
+            onNavigate={onNavigate}
             placeholder={
               connected ? (side === "remote" ? "/" : "Path...") : "Not connected"
             }
-            className="h-7 w-full rounded border border-zinc-300 bg-white px-2.5 font-mono text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200 dark:placeholder:text-zinc-600"
           />
-        </form>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowHidden((v) => !v)}
+          disabled={!connected}
+          title={showHidden ? "Hide dotfiles" : "Show dotfiles"}
+          aria-label={showHidden ? "Hide dotfiles" : "Show dotfiles"}
+          aria-pressed={showHidden}
+          className={`flex h-7 w-7 items-center justify-center rounded border font-mono text-[11px] font-semibold transition disabled:opacity-40 ${
+            showHidden
+              ? "border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+              : "border-zinc-300 bg-white text-zinc-500 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          }`}
+        >
+          .*
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleFilterBar}
+          disabled={!connected}
+          title="Filter files (Ctrl/Cmd+F)"
+          aria-label="Filter files"
+          aria-pressed={filterOpen}
+          className={`flex h-7 w-7 items-center justify-center rounded border transition disabled:opacity-40 ${
+            filterOpen || filterQuery
+              ? "border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+              : "border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          }`}
+        >
+          <Filter className="h-3.5 w-3.5" />
+        </button>
 
         {side === "remote" && onEditRemoteFile && (
           <button
@@ -1127,6 +1547,44 @@ export const FilePane = memo(function FilePane({
         </button>
       </div>
 
+      {/* Quick filter bar */}
+      {connected && (filterOpen || filterQuery.length > 0) && (
+        <div className="flex items-center gap-2 border-b border-zinc-200 bg-zinc-50/80 px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900/50">
+          <Filter className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          <input
+            ref={filterInputRef}
+            type="text"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setFilterQuery("");
+                setFilterOpen(false);
+                bodyRef.current?.focus();
+              }
+            }}
+            placeholder="Filter by name…"
+            className="h-6 min-w-0 flex-1 rounded border border-zinc-300 bg-white px-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:placeholder:text-zinc-500"
+          />
+          <span className="shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+            {displayedEntries.length}/{entries.length}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setFilterQuery("");
+              setFilterOpen(false);
+              bodyRef.current?.focus();
+            }}
+            aria-label="Close filter"
+            className="rounded p-0.5 text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Inline error */}
       {error && (
         <div className="border-b border-rose-300 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/50 dark:text-rose-200">
@@ -1137,6 +1595,7 @@ export const FilePane = memo(function FilePane({
       {/* Body */}
       <div
         ref={bodyRef}
+        data-pane-body="true"
         tabIndex={0}
         className="relative min-h-0 flex-1 overflow-auto focus:outline-none"
         onMouseDown={handleBodyMouseDown}
@@ -1173,24 +1632,68 @@ export const FilePane = memo(function FilePane({
           <table className="w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-[11px] font-medium uppercase tracking-wide text-zinc-500 select-none dark:border-zinc-800 dark:bg-zinc-900/95">
               <tr>
-                <th className="px-3 py-1.5">Name</th>
-                <th className="w-24 px-3 py-1.5 text-right">Size</th>
+                <th className="px-3 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSort("name")}
+                    className="inline-flex items-center gap-1 uppercase tracking-wide hover:text-zinc-900 dark:hover:text-zinc-100"
+                  >
+                    Name
+                    {sortBy === "name" &&
+                      (sortDir === "asc" ? (
+                        <ChevronUp className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ))}
+                  </button>
+                </th>
+                <th className="w-24 px-3 py-1.5 text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort("size")}
+                    className="inline-flex items-center justify-end gap-1 uppercase tracking-wide hover:text-zinc-900 dark:hover:text-zinc-100"
+                  >
+                    Size
+                    {sortBy === "size" &&
+                      (sortDir === "asc" ? (
+                        <ChevronUp className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ))}
+                  </button>
+                </th>
                 <th className="w-28 px-3 py-1.5 font-mono">Permissions</th>
-                <th className="w-40 px-3 py-1.5">Modified</th>
+                <th className="w-40 px-3 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSort("modified")}
+                    className="inline-flex items-center gap-1 uppercase tracking-wide hover:text-zinc-900 dark:hover:text-zinc-100"
+                  >
+                    Modified
+                    {sortBy === "modified" &&
+                      (sortDir === "asc" ? (
+                        <ChevronUp className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                      ))}
+                  </button>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900/80">
-              {entries.length === 0 && !loading ? (
+              {displayedEntries.length === 0 && !loading ? (
                 <tr>
                   <td
                     colSpan={4}
                     className="px-3 py-8 text-center text-xs text-zinc-500 select-none"
                   >
-                    Directory is empty
+                    {entries.length === 0
+                      ? "Directory is empty"
+                      : "No items match the current filter"}
                   </td>
                 </tr>
               ) : (
-                entries.map((entry) => {
+                displayedEntries.map((entry) => {
                   const isSelected = selectedSet.has(entry.path);
                   const isDropTarget =
                     entry.isDir && entry.path === activeFolderHighlight;
@@ -1201,6 +1704,7 @@ export const FilePane = memo(function FilePane({
                       isSelected={isSelected}
                       isDropTarget={isDropTarget}
                       connected={connected}
+                      compareStatus={compareMap?.get(entry.name)}
                       onRowClick={handleRowClick}
                       onRowDoubleClick={handleRowDoubleClick}
                       onRowContextMenu={handleRowContextMenu}
@@ -1220,7 +1724,13 @@ export const FilePane = memo(function FilePane({
 
       {/* Footer summary */}
       <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50 px-3 py-1 text-[11px] text-zinc-500 select-none dark:border-zinc-800/80 dark:bg-zinc-900/40">
-        <span>{connected ? `${entries.length} items` : "Offline"}</span>
+        <span>
+          {connected
+            ? displayedEntries.length === entries.length
+              ? `${entries.length} items`
+              : `${displayedEntries.length} of ${entries.length} items`
+            : "Offline"}
+        </span>
         {selectedEntries.length > 1 ? (
           <span className="truncate pl-4 text-zinc-600 dark:text-zinc-400">
             Selected: {selectedEntries.length} items

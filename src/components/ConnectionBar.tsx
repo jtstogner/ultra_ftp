@@ -3,12 +3,15 @@ import {
   ArrowLeftRight,
   BookmarkPlus,
   FolderKey,
+  GitCompareArrows,
   KeyRound,
   Loader2,
   Lock,
   Plug,
   Server,
   Settings,
+  ShieldCheck,
+  Terminal as TerminalIcon,
   Unplug,
   X,
 } from "lucide-react";
@@ -17,6 +20,7 @@ import type {
   ConnectionConfig,
   Protocol,
   QuickConnectDraft,
+  SavedAuthType,
   SessionInfo,
   ThemePreference,
 } from "../types/transfer";
@@ -30,16 +34,18 @@ interface ConnectionBarProps {
   profileCount: number;
   activeProfileName: string | null;
   selectedDraft: QuickConnectDraft | null;
+  terminalOpen: boolean;
+  compareActive: boolean;
   onThemeChange: (theme: ThemePreference) => void;
   onOpenManager: () => void;
   onOpenSettings: () => void;
+  onOpenSync: () => void;
+  onToggleTerminal: () => void;
   onSaveCurrentAsProfile: (draft: QuickConnectDraft) => void;
   onDismissError: () => void;
   onConnect: (config: ConnectionConfig) => Promise<void>;
   onDisconnect: () => Promise<void>;
 }
-
-type AuthMode = "password" | "privateKey";
 
 export const ConnectionBar = memo(function ConnectionBar({
   session,
@@ -49,9 +55,13 @@ export const ConnectionBar = memo(function ConnectionBar({
   profileCount,
   activeProfileName,
   selectedDraft,
+  terminalOpen,
+  compareActive,
   onThemeChange,
   onOpenManager,
   onOpenSettings,
+  onOpenSync,
+  onToggleTerminal,
   onSaveCurrentAsProfile,
   onDismissError,
   onConnect,
@@ -61,10 +71,11 @@ export const ConnectionBar = memo(function ConnectionBar({
   const [host, setHost] = useState("");
   const [port, setPort] = useState("22");
   const [username, setUsername] = useState("");
-  const [authMode, setAuthMode] = useState<AuthMode>("password");
+  const [authMode, setAuthMode] = useState<SavedAuthType>("password");
   const [password, setPassword] = useState("");
   const [keyPath, setKeyPath] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [proxyJump, setProxyJump] = useState("");
 
   useEffect(() => {
     if (!selectedDraft) return;
@@ -74,6 +85,7 @@ export const ConnectionBar = memo(function ConnectionBar({
     setUsername(selectedDraft.username);
     setAuthMode(selectedDraft.authType);
     setKeyPath(selectedDraft.keyPath);
+    setProxyJump(selectedDraft.proxyJump ?? "");
     setPassword("");
     setPassphrase("");
   }, [selectedDraft]);
@@ -88,6 +100,7 @@ export const ConnectionBar = memo(function ConnectionBar({
     }
 
     const parsedPort = Number.parseInt(port, 10);
+    const trimmedProxy = proxyJump.trim();
     const config: ConnectionConfig = {
       host: host.trim(),
       port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
@@ -96,11 +109,14 @@ export const ConnectionBar = memo(function ConnectionBar({
       auth:
         authMode === "password"
           ? { type: "password", password }
-          : {
-              type: "privateKey",
-              keyPath: keyPath.trim(),
-              passphrase: passphrase.length > 0 ? passphrase : null,
-            },
+          : authMode === "agent"
+            ? { type: "agent" }
+            : {
+                type: "privateKey",
+                keyPath: keyPath.trim(),
+                passphrase: passphrase.length > 0 ? passphrase : null,
+              },
+      proxyJump: trimmedProxy.length > 0 ? trimmedProxy : null,
       strictHostKeyChecking: false,
     };
 
@@ -116,6 +132,7 @@ export const ConnectionBar = memo(function ConnectionBar({
 
   function handleSaveBookmark() {
     const parsedPort = Number.parseInt(port, 10);
+    const trimmedProxy = proxyJump.trim();
     onSaveCurrentAsProfile({
       protocol,
       host: host.trim(),
@@ -123,7 +140,13 @@ export const ConnectionBar = memo(function ConnectionBar({
       username: username.trim(),
       authType: authMode,
       keyPath: keyPath.trim(),
-      initialSecret: authMode === "password" ? password : passphrase,
+      proxyJump: trimmedProxy.length > 0 ? trimmedProxy : undefined,
+      initialSecret:
+        authMode === "password"
+          ? password
+          : authMode === "privateKey"
+            ? passphrase
+            : "",
     });
   }
 
@@ -231,6 +254,20 @@ export const ConnectionBar = memo(function ConnectionBar({
             <KeyRound className="h-3 w-3" />
             SSH Key
           </button>
+          <button
+            type="button"
+            disabled={isConnected || connecting}
+            onClick={() => setAuthMode("agent")}
+            title="Authenticate via SSH Agent (SSH_AUTH_SOCK / Windows OpenSSH Agent)"
+            className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+              authMode === "agent"
+                ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            } disabled:opacity-50`}
+          >
+            <ShieldCheck className="h-3 w-3" />
+            Agent
+          </button>
         </div>
 
         {/* Auth inputs */}
@@ -243,6 +280,18 @@ export const ConnectionBar = memo(function ConnectionBar({
             placeholder="password"
             className="h-8 w-32 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
+        ) : authMode === "agent" ? (
+          <span
+            title={
+              proxyJump.trim()
+                ? `ProxyJump: ${proxyJump.trim()}`
+                : "Uses system SSH agent credentials"
+            }
+            className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 text-[11px] text-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400"
+          >
+            <ShieldCheck className="h-3 w-3 text-blue-500" />
+            SSH Agent
+          </span>
         ) : (
           <div className="flex items-center gap-1.5">
             <input
@@ -314,8 +363,41 @@ export const ConnectionBar = memo(function ConnectionBar({
           <BookmarkPlus className="h-4 w-4" />
         </button>
 
-        {/* Right group: status pill + theme toggle */}
+        {/* Right group: tools + status pill + theme toggle */}
         <div className="ml-auto flex items-center gap-2 text-[11px]">
+          {isConnected && (
+            <>
+              <button
+                type="button"
+                onClick={onOpenSync}
+                title="Compare & Synchronize Directories"
+                aria-label="Compare and Sync"
+                className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition ${
+                  compareActive
+                    ? "border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+                    : "border-zinc-300 bg-zinc-50 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                }`}
+              >
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Sync</span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleTerminal}
+                title={terminalOpen ? "Hide SSH Terminal" : "Open SSH Terminal"}
+                aria-label="Toggle SSH Terminal"
+                aria-pressed={terminalOpen}
+                className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition ${
+                  terminalOpen
+                    ? "border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+                    : "border-zinc-300 bg-zinc-50 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                }`}
+              >
+                <TerminalIcon className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Terminal</span>
+              </button>
+            </>
+          )}
           {isConnected ? (
             <span className="inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-emerald-700 dark:text-emerald-300">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 dark:bg-emerald-400" />

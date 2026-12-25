@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Copy,
+  FileDown,
   FolderKey,
   FolderOpen,
   KeyRound,
@@ -15,9 +16,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { pickKeyFile, pickLocalFolder } from "../api/tauri";
+import { importSshConfig, pickKeyFile, pickLocalFolder } from "../api/tauri";
 import type {
   ConnectionProfile,
+  ImportedSshHost,
   Protocol,
   QuickConnectDraft,
   SavedAuthType,
@@ -50,6 +52,7 @@ interface FormState {
   protocol: Protocol;
   authType: SavedAuthType;
   keyPath: string;
+  proxyJump: string;
   defaultRemotePath: string;
   defaultLocalPath: string;
   strictHostKeyChecking: boolean;
@@ -66,6 +69,7 @@ const EMPTY_FORM: FormState = {
   protocol: "sftp",
   authType: "privateKey",
   keyPath: "",
+  proxyJump: "",
   defaultRemotePath: "",
   defaultLocalPath: "",
   strictHostKeyChecking: false,
@@ -83,6 +87,7 @@ function profileToForm(profile: ConnectionProfile): FormState {
     protocol: profile.protocol,
     authType: profile.authType,
     keyPath: profile.keyPath ?? "",
+    proxyJump: profile.proxyJump ?? "",
     defaultRemotePath: profile.defaultRemotePath ?? "",
     defaultLocalPath: profile.defaultLocalPath ?? "",
     strictHostKeyChecking: profile.strictHostKeyChecking,
@@ -100,6 +105,7 @@ function draftToForm(draft: QuickConnectDraft): FormState {
     protocol: draft.protocol,
     authType: draft.authType,
     keyPath: draft.keyPath,
+    proxyJump: draft.proxyJump ?? "",
     strictHostKeyChecking: draft.strictHostKeyChecking ?? false,
     hasSavedSecret: false,
   };
@@ -133,6 +139,7 @@ function formToInput(form: FormState, secretUpdate: SecretUpdate): SaveProfileIn
     protocol: form.protocol,
     authType: form.authType,
     keyPath: form.keyPath.trim() || null,
+    proxyJump: form.proxyJump.trim() || null,
     defaultRemotePath: form.defaultRemotePath.trim() || null,
     defaultLocalPath: form.defaultLocalPath.trim() || null,
     strictHostKeyChecking: form.strictHostKeyChecking,
@@ -160,6 +167,10 @@ export function ConnectionManager({
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importedHosts, setImportedHosts] = useState<ImportedSshHost[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
   const secretInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -168,6 +179,8 @@ export function ConnectionManager({
     setConfirmDelete(false);
     setSaveSecret(true);
     setClearSavedSecret(false);
+    setImportOpen(false);
+    setImportError(null);
 
     if (initialDraft) {
       setForm(draftToForm(initialDraft));
@@ -256,6 +269,46 @@ export function ConnectionManager({
     if (selected) {
       setForm((prev) => ({ ...prev, defaultLocalPath: selected }));
     }
+  }
+
+  async function handleOpenImportSshConfig() {
+    if (importOpen) {
+      setImportOpen(false);
+      return;
+    }
+    setImportOpen(true);
+    setImportLoading(true);
+    setImportError(null);
+    try {
+      const hosts = await importSshConfig();
+      setImportedHosts(hosts);
+    } catch (err) {
+      setImportError(String(err));
+      setImportedHosts([]);
+    } finally {
+      setImportLoading(false);
+    }
+  }
+
+  function handleImportHost(host: ImportedSshHost) {
+    setForm({
+      ...EMPTY_FORM,
+      name: host.alias,
+      group: "SSH Config",
+      host: host.host,
+      port: String(host.port || 22),
+      username: host.username ?? "",
+      protocol: "sftp",
+      authType: host.keyPath ? "privateKey" : "agent",
+      keyPath: host.keyPath ?? "",
+      proxyJump: host.proxyJump ?? "",
+    });
+    setSessionSecret("");
+    setSaveSecret(true);
+    setClearSavedSecret(false);
+    setConfirmDelete(false);
+    setError(null);
+    setImportOpen(false);
   }
 
   function computeSecretUpdate(): SecretUpdate {
@@ -394,14 +447,78 @@ export function ConnectionManager({
                   className="h-7.5 w-full rounded-md border border-zinc-300 bg-white pr-2.5 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500"
                 />
               </div>
-              <button
-                type="button"
-                onClick={handleNew}
-                className="flex h-7.5 items-center justify-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 text-xs font-medium text-zinc-800 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                New Connection
-              </button>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleNew}
+                  className="flex h-7.5 flex-1 items-center justify-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2 text-xs font-medium text-zinc-800 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenImportSshConfig}
+                  title="Import hosts from ~/.ssh/config"
+                  className={`flex h-7.5 items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium transition ${
+                    importOpen
+                      ? "border-blue-500/50 bg-blue-50 text-blue-700 dark:border-blue-400/50 dark:bg-blue-500/15 dark:text-blue-300"
+                      : "border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  }`}
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  SSH Config
+                </button>
+              </div>
+              {importOpen && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-2 dark:border-blue-900/60 dark:bg-blue-950/30">
+                  <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-300">
+                    <span>Import from ~/.ssh/config</span>
+                    <button
+                      type="button"
+                      onClick={() => setImportOpen(false)}
+                      className="rounded p-0.5 hover:bg-blue-100 dark:hover:bg-blue-900/50"
+                      aria-label="Close SSH config import"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {importLoading ? (
+                    <div className="flex items-center gap-1.5 py-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Reading SSH config…
+                    </div>
+                  ) : importError ? (
+                    <div className="py-1 text-[11px] text-rose-600 dark:text-rose-400">
+                      {importError}
+                    </div>
+                  ) : importedHosts.length === 0 ? (
+                    <div className="py-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      No host entries found in ~/.ssh/config.
+                    </div>
+                  ) : (
+                    <div className="max-h-40 space-y-1 overflow-y-auto">
+                      {importedHosts.map((host) => (
+                        <button
+                          key={`${host.alias}-${host.host}-${host.port}`}
+                          type="button"
+                          onClick={() => handleImportHost(host)}
+                          className="w-full rounded border border-zinc-200 bg-white px-2 py-1.5 text-left transition hover:border-blue-400 hover:bg-blue-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:border-blue-500/60 dark:hover:bg-zinc-800"
+                        >
+                          <div className="truncate text-[11px] font-semibold text-zinc-900 dark:text-zinc-100">
+                            {host.alias}
+                          </div>
+                          <div className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                            {host.username ? `${host.username}@` : ""}
+                            {host.host}:{host.port}
+                            {host.proxyJump ? ` via ${host.proxyJump}` : ""}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -617,10 +734,33 @@ export function ConnectionManager({
                       <Lock className="h-3 w-3" />
                       Password
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForm((p) => ({ ...p, authType: "agent" }));
+                        setSessionSecret("");
+                        setClearSavedSecret(true);
+                        setError(null);
+                      }}
+                      className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+                        form.authType === "agent"
+                          ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
+                          : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      <ShieldCheck className="h-3 w-3" />
+                      SSH Agent
+                    </button>
                   </div>
                 </div>
 
-                {form.authType === "privateKey" ? (
+                {form.authType === "agent" ? (
+                  <p className="rounded-md border border-zinc-200 bg-white px-3 py-2 text-[11px] leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+                    Authenticates using identities from your running SSH agent
+                    (Unix <code className="font-mono">SSH_AUTH_SOCK</code> or Windows
+                    OpenSSH Agent named pipe). No secret is stored.
+                  </p>
+                ) : form.authType === "privateKey" ? (
                   <div className="grid grid-cols-1 gap-3">
                     <div>
                       <label className={labelClass} htmlFor="pm-key">
@@ -755,6 +895,21 @@ export function ConnectionManager({
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* ProxyJump / Bastion */}
+              <div>
+                <label className={labelClass} htmlFor="pm-proxy-jump">
+                  ProxyJump / Bastion Host (optional)
+                </label>
+                <input
+                  id="pm-proxy-jump"
+                  type="text"
+                  value={form.proxyJump}
+                  onChange={(e) => setForm((p) => ({ ...p, proxyJump: e.target.value }))}
+                  placeholder="user@bastion.example.com:22"
+                  className={`${inputClass} font-mono`}
+                />
               </div>
 
               {/* Default Directories */}

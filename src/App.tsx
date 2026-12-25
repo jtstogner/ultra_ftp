@@ -1,6 +1,9 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -17,8 +20,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  cancelTransfer,
+  chmodRemoteEntry,
   clearCompletedTransfers,
   closeRemoteEdit,
+  compressRemoteEntries,
   connect,
   connectProfile,
   createLocalDir,
@@ -27,6 +33,7 @@ import {
   deleteProfile,
   deleteRemoteEntries,
   disconnect,
+  extractRemoteArchive,
   getLocalHome,
   getSettings,
   inspectLocalPaths,
@@ -37,17 +44,35 @@ import {
   onDeleteProgress,
   onNativeDragDrop,
   onRemoteEditChanged,
+  onTerminalClosed,
+  onTerminalData,
   onTransferProgress,
   openRemoteFileForEdit,
+  openTerminal,
+  previewLocalFile,
+  previewRemoteFile,
   readClipboardText,
   renameLocalEntry,
   renameRemoteEntry,
+  resizeTerminal,
+  retryTransfer,
   saveProfile,
   saveRemoteEdit,
   saveSettings,
+  setActiveSession,
+  statLocalEntry,
+  statRemoteEntry,
   transferFile,
+  trustHostKey,
   writeClipboardText,
+  writeTerminal,
 } from "./api/tauri";
+import { checkForUpdate, type UpdateInfo } from "./api/updater";
+import {
+  ConflictDialog,
+  type ConflictAction,
+  type ConflictInfo,
+} from "./components/ConflictDialog";
 import { ConnectionBar } from "./components/ConnectionBar";
 import { ConnectionManager } from "./components/ConnectionManager";
 import {
@@ -59,28 +84,104 @@ import { DeleteProgressBar } from "./components/DeleteProgressBar";
 import {
   FilePane,
   formatBytes,
+  type ArchiveFormat,
   type InternalDragPayload,
 } from "./components/FilePane";
+import { HostKeyDialog } from "./components/HostKeyDialog";
+import { PermissionsDialog } from "./components/PermissionsDialog";
 import { PromptDialog, type PromptDialogConfig } from "./components/PromptDialog";
+import { QuickPreviewModal } from "./components/QuickPreviewModal";
+import {
+  SessionTabBar,
+  type SessionTab,
+  type SessionTabStatus,
+} from "./components/SessionTabBar";
 import { SettingsModal } from "./components/SettingsModal";
+import { SyncModal, type SyncActionItem } from "./components/SyncModal";
 import { TransferQueue } from "./components/TransferQueue";
+import { UpdateBanner } from "./components/UpdateBanner";
+
+const TerminalDrawer = lazy(() =>
+  import("./components/TerminalDrawer").then((m) => ({ default: m.TerminalDrawer })),
+);
 import { useTheme } from "./hooks/useTheme";
+import { compareDirectories } from "./utils/dirCompare";
 import { pruneSelectedPaths, reconcileFileEntries } from "./utils/fileEntries";
-import { getParentPath, isMacOS, joinPath } from "./utils/paths";
+import { getBaseName, getParentPath, isMacOS, joinPath } from "./utils/paths";
 import type {
   AppSettings,
+  ConflictPolicy,
   ConnectionConfig,
   ConnectionProfile,
   DeleteProgressEvent,
   FileEntry,
+  FilePreview,
+  HostKeyPromptInfo,
+  Protocol,
   QuickConnectDraft,
   RemoteEditChangedEvent,
   RemoteEditSession,
   SaveProfileInput,
   SessionInfo,
+  TransferDirection,
   TransferProgressEvent,
   TransferRecord,
 } from "./types/transfer";
+
+interface SessionTabEntry {
+  id: string;
+  session: SessionInfo | null;
+  status: SessionTabStatus;
+  protocol: Protocol;
+  host: string;
+  port: number;
+  username: string;
+  profileId: string | null;
+  profileName: string | null;
+  remotePath: string;
+  remoteEntries: FileEntry[];
+  remoteSelected: string[];
+  remoteLoading: boolean;
+  remoteError: string | null;
+  terminalId: string | null;
+  terminalOpen: boolean;
+}
+
+interface PendingHostKeyPrompt {
+  info: HostKeyPromptInfo;
+  retry: () => Promise<void>;
+}
+
+interface PreviewState {
+  fileName: string;
+  filePath: string;
+  side: "local" | "remote";
+  entry: FileEntry;
+  preview: FilePreview | null;
+  loading: boolean;
+  error: string | null;
+}
+
+function createEmptyTab(): SessionTabEntry {
+  return {
+    id: crypto.randomUUID(),
+    session: null,
+    status: "disconnected",
+    protocol: "sftp",
+    host: "",
+    port: 22,
+    username: "",
+    profileId: null,
+    profileName: null,
+    remotePath: "",
+    remoteEntries: [],
+    remoteSelected: [],
+    remoteLoading: false,
+    remoteError: null,
+    terminalId: null,
+    terminalOpen: false,
+  };
+}
 
 function validateEntryName(name: string): string {
   const trimmed = name.trim();
@@ -94,6 +195,11 @@ function validateEntryName(name: string): string {
     throw new Error("Name cannot contain path separators ('/' or '\\').");
   }
   return trimmed;
+}
+
+function conflictActionToPolicy(action: ConflictAction): ConflictPolicy {
+  if (action === "overwriteNewer") return "overwriteNewerOrDifferent";
+  return action;
 }
 
 function isEditableElement(
@@ -150,6 +256,10 @@ function replaceInputSelection(
   } catch {
     // Some input types (e.g. number) do not support setSelectionRange
   }
+}
+
+function shellQuotePosix(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 const LEFT_PANE_STORAGE_KEY = "ultra-ftp.left-pane-pct";
@@ -225,18 +335,20 @@ export default function App() {
     };
   }, []);
 
-  const [session, setSession] = useState<SessionInfo | null>(null);
+  // Multi-tab session state
+  const [tabs, setTabs] = useState<SessionTabEntry[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connError, setConnError] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>({
     defaultEditor: null,
     maxConcurrentTransfers: 4,
+    defaultConflictPolicy: "ask",
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
-  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerDraft, setManagerDraft] = useState<QuickConnectDraft | null>(null);
   const [quickConnectDraft, setQuickConnectDraft] = useState<QuickConnectDraft | null>(
@@ -249,11 +361,6 @@ export default function App() {
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const [remotePath, setRemotePath] = useState("");
-  const [remoteEntries, setRemoteEntries] = useState<FileEntry[]>([]);
-  const [remoteSelected, setRemoteSelected] = useState<string[]>([]);
-  const [remoteLoading, setRemoteLoading] = useState(false);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remoteLiveSync, setRemoteLiveSync] = useState(true);
 
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
@@ -272,17 +379,53 @@ export default function App() {
     folderPath: string | null;
   } | null>(null);
 
-  const sessionRef = useRef<SessionInfo | null>(null);
-  const remotePathRef = useRef("");
-  const localPathRef = useRef("");
+  // Wave 1 modal/feature states
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<PendingHostKeyPrompt | null>(null);
+  const [hostKeySaving, setHostKeySaving] = useState(false);
+  const [hostKeyError, setHostKeyError] = useState<string | null>(null);
+
+  const [conflictInfo, setConflictInfo] = useState<ConflictInfo | null>(null);
+  const conflictResolverRef = useRef<
+    ((result: { action: ConflictAction; applyToAll: boolean } | null) => void) | null
+  >(null);
+
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [compareActive, setCompareActive] = useState(false);
+  const [permissionsTarget, setPermissionsTarget] = useState<FileEntry | null>(null);
+  const [previewState, setPreviewState] = useState<PreviewState | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [terminalMounted, setTerminalMounted] = useState(false);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? null,
+    [tabs, activeTabId],
+  );
+  const session = activeTab?.session ?? null;
+  const activeProfileId = activeTab?.profileId ?? null;
+  const remotePath = activeTab?.remotePath ?? "";
+  const remoteEntries = activeTab?.remoteEntries ?? [];
+  const remoteSelected = activeTab?.remoteSelected ?? [];
+  const remoteLoading = activeTab?.remoteLoading ?? false;
+  const remoteError = activeTab?.remoteError ?? null;
+
+  const tabsRef = useRef<SessionTabEntry[]>(tabs);
+  const activeTabIdRef = useRef<string | null>(activeTabId);
+  const sessionRef = useRef<SessionInfo | null>(session);
+  const remotePathRef = useRef(remotePath);
+  const localPathRef = useRef(localPath);
+  const settingsRef = useRef(settings);
   const activeDragRef = useRef<InternalDragPayload | null>(null);
-  const remoteLoadGenRef = useRef(0);
+  const remoteLoadGenRef = useRef(new Map<string, number>());
   const remoteSyncInFlightRef = useRef(false);
   const remotePollErrorsRef = useRef(0);
   const hasActiveRemoteMutationRef = useRef(false);
+
+  tabsRef.current = tabs;
+  activeTabIdRef.current = activeTabId;
   sessionRef.current = session;
   remotePathRef.current = remotePath;
   localPathRef.current = localPath;
+  settingsRef.current = settings;
   activeDragRef.current = activeDrag;
   hasActiveRemoteMutationRef.current =
     transfers.some(
@@ -294,6 +437,13 @@ export default function App() {
       (d) =>
         d.side === "remote" && (d.phase === "scanning" || d.phase === "deleting"),
     );
+
+  const updateTab = useCallback(
+    (tabId: string, updater: (tab: SessionTabEntry) => SessionTabEntry) => {
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+    },
+    [],
+  );
 
   const handleToggleRemoteLiveSync = useCallback(() => {
     setRemoteLiveSync((v) => !v);
@@ -326,40 +476,78 @@ export default function App() {
     }
   }, []);
 
-  const loadRemote = useCallback(async (path: string) => {
-    const gen = ++remoteLoadGenRef.current;
-    remotePollErrorsRef.current = 0;
-    const isSamePath = remotePathRef.current === path;
-    setRemoteLoading(true);
-    setRemoteError(null);
-    try {
-      const entries = await listRemoteDir(path);
-      if (remoteLoadGenRef.current !== gen) return;
-      setRemotePath(path);
-      if (isSamePath) {
-        setRemoteEntries((prev) => {
-          const reconciled = reconcileFileEntries(prev, entries);
-          return reconciled.changed ? reconciled.entries : prev;
+  const loadRemoteForTab = useCallback(
+    async (tabId: string, sessionId: string, path: string) => {
+      const gen = (remoteLoadGenRef.current.get(tabId) ?? 0) + 1;
+      remoteLoadGenRef.current.set(tabId, gen);
+      remotePollErrorsRef.current = 0;
+
+      const existingTab = tabsRef.current.find((t) => t.id === tabId);
+      const isSamePath = existingTab?.remotePath === path;
+
+      updateTab(tabId, (t) => ({ ...t, remoteLoading: true, remoteError: null }));
+      try {
+        const entries = await listRemoteDir(path, sessionId);
+        if (remoteLoadGenRef.current.get(tabId) !== gen) return;
+        updateTab(tabId, (t) => {
+          if (t.session?.sessionId !== sessionId) return t;
+          if (isSamePath) {
+            const reconciled = reconcileFileEntries(t.remoteEntries, entries);
+            return {
+              ...t,
+              remotePath: path,
+              remoteEntries: reconciled.changed ? reconciled.entries : t.remoteEntries,
+              remoteSelected: pruneSelectedPaths(t.remoteSelected, entries),
+              remoteLoading: false,
+              remoteError: null,
+            };
+          }
+          return {
+            ...t,
+            remotePath: path,
+            remoteEntries: entries,
+            remoteSelected: [],
+            remoteLoading: false,
+            remoteError: null,
+          };
         });
-        setRemoteSelected((prev) => pruneSelectedPaths(prev, entries));
-      } else {
-        setRemoteEntries(entries);
-        setRemoteSelected([]);
+      } catch (err) {
+        if (remoteLoadGenRef.current.get(tabId) !== gen) return;
+        updateTab(tabId, (t) => ({
+          ...t,
+          remoteLoading: false,
+          remoteError: String(err),
+        }));
       }
-    } catch (err) {
-      if (remoteLoadGenRef.current !== gen) return;
-      setRemoteError(String(err));
-    } finally {
-      if (remoteLoadGenRef.current === gen) {
-        setRemoteLoading(false);
-      }
-    }
-  }, []);
+    },
+    [updateTab],
+  );
+
+  const loadRemote = useCallback(
+    async (path: string) => {
+      const tabId = activeTabIdRef.current;
+      const currentSession = sessionRef.current;
+      if (!tabId || !currentSession) return;
+      await loadRemoteForTab(tabId, currentSession.sessionId, path);
+    },
+    [loadRemoteForTab],
+  );
+
+  const setRemoteSelected = useCallback(
+    (paths: string[]) => {
+      const tabId = activeTabIdRef.current;
+      if (!tabId) return;
+      updateTab(tabId, (t) => ({ ...t, remoteSelected: paths }));
+    },
+    [updateTab],
+  );
 
   const refreshRemoteSilent = useCallback(async () => {
+    const tabId = activeTabIdRef.current;
     const currentSession = sessionRef.current;
     const targetPath = remotePathRef.current;
     if (
+      !tabId ||
       !currentSession ||
       !targetPath ||
       remoteSyncInFlightRef.current ||
@@ -369,35 +557,38 @@ export default function App() {
       return;
     }
 
-    const gen = remoteLoadGenRef.current;
+    const gen = remoteLoadGenRef.current.get(tabId) ?? 0;
     const sessionId = currentSession.sessionId;
     remoteSyncInFlightRef.current = true;
     try {
-      const entries = await listRemoteDir(targetPath);
+      const entries = await listRemoteDir(targetPath, sessionId);
       remotePollErrorsRef.current = 0;
       if (
-        remoteLoadGenRef.current !== gen ||
+        (remoteLoadGenRef.current.get(tabId) ?? 0) !== gen ||
+        activeTabIdRef.current !== tabId ||
         remotePathRef.current !== targetPath ||
         sessionRef.current?.sessionId !== sessionId
       ) {
         return;
       }
-      let didChange = false;
-      setRemoteEntries((prev) => {
-        const reconciled = reconcileFileEntries(prev, entries);
-        didChange = reconciled.changed;
-        return reconciled.changed ? reconciled.entries : prev;
+      updateTab(tabId, (t) => {
+        if (t.session?.sessionId !== sessionId || t.remotePath !== targetPath) return t;
+        const reconciled = reconcileFileEntries(t.remoteEntries, entries);
+        return {
+          ...t,
+          remoteEntries: reconciled.changed ? reconciled.entries : t.remoteEntries,
+          remoteSelected: reconciled.changed
+            ? pruneSelectedPaths(t.remoteSelected, entries)
+            : t.remoteSelected,
+          remoteError: null,
+        };
       });
-      if (didChange) {
-        setRemoteSelected((prev) => pruneSelectedPaths(prev, entries));
-      }
-      setRemoteError((prev) => (prev === null ? prev : null));
     } catch {
       remotePollErrorsRef.current += 1;
     } finally {
       remoteSyncInFlightRef.current = false;
     }
-  }, []);
+  }, [updateTab]);
 
   const refreshProfiles = useCallback(async () => {
     const list = await listProfiles();
@@ -413,7 +604,9 @@ export default function App() {
       if (isEditableElement(e.target)) {
         const el = e.target;
         const wasFocused = document.activeElement === el;
-        const start = wasFocused ? (el.selectionStart ?? el.value.length) : el.value.length;
+        const start = wasFocused
+          ? (el.selectionStart ?? el.value.length)
+          : el.value.length;
         const end = wasFocused ? (el.selectionEnd ?? el.value.length) : el.value.length;
         const hasSelection = end > start;
         const isPassword = el instanceof HTMLInputElement && el.type === "password";
@@ -517,6 +710,15 @@ export default function App() {
       } catch {
         // Ignore if settings cannot be read on startup
       }
+
+      // Silent startup update check
+      checkForUpdate()
+        .then((update) => {
+          if (active && update) {
+            setAvailableUpdate(update);
+          }
+        })
+        .catch(() => {});
     }
 
     init();
@@ -541,9 +743,13 @@ export default function App() {
           batch.delete(item.id);
           return {
             ...item,
+            sessionId: evt.sessionId ?? item.sessionId,
             isDir: evt.isDir,
             transferredBytes: evt.transferredBytes,
             totalBytes: evt.totalBytes || item.totalBytes,
+            speedBytesPerSec: evt.speedBytesPerSec,
+            etaSecs: evt.etaSecs,
+            canResume: evt.canResume,
             filesTotal: evt.filesTotal ?? item.filesTotal,
             filesCompleted: evt.filesCompleted ?? item.filesCompleted,
             currentFile: evt.currentFile,
@@ -567,7 +773,12 @@ export default function App() {
 
     const unlistenProgressPromise = onTransferProgress((evt) => {
       pendingTransfers.set(evt.id, evt);
-      if (evt.status === "completed" || evt.status === "failed") {
+      if (
+        evt.status === "completed" ||
+        evt.status === "failed" ||
+        evt.status === "cancelled" ||
+        evt.status === "skipped"
+      ) {
         flushTransfers();
       } else if (transferFlushTimer === null) {
         transferFlushTimer = window.setTimeout(flushTransfers, 60);
@@ -646,42 +857,262 @@ export default function App() {
     };
   }, [loadLocal]);
 
+  const ensureTargetTab = useCallback(
+    (initMeta: {
+      protocol: Protocol;
+      host: string;
+      port: number;
+      username: string;
+      profileId: string | null;
+      profileName: string | null;
+    }): string => {
+      const currentActive = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+      if (currentActive && !currentActive.session) {
+        updateTab(currentActive.id, (t) => ({
+          ...t,
+          ...initMeta,
+          status: "connecting",
+          remoteError: null,
+        }));
+        return currentActive.id;
+      }
+      const newTab: SessionTabEntry = {
+        ...createEmptyTab(),
+        ...initMeta,
+        status: "connecting",
+      };
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(newTab.id);
+      return newTab.id;
+    },
+    [updateTab],
+  );
+
   const handleConnect = useCallback(
     async (config: ConnectionConfig) => {
+      const tabId = ensureTargetTab({
+        protocol: config.protocol,
+        host: config.host,
+        port: config.port,
+        username: config.username,
+        profileId: null,
+        profileName: null,
+      });
       setConnecting(true);
       setConnError(null);
       try {
-        const info = await connect(config);
-        setSession(info);
-        setActiveProfileId(null);
-        await loadRemote(info.initialRemotePath);
+        const outcome = await connect(config);
+        if (outcome.status === "hostKeyPrompt") {
+          updateTab(tabId, (t) => ({ ...t, status: "disconnected" }));
+          setHostKeyError(null);
+          setHostKeyPrompt({
+            info: outcome.prompt,
+            retry: () => handleConnect(config),
+          });
+          return;
+        }
+        const info = outcome.session;
+        updateTab(tabId, (t) => ({
+          ...t,
+          session: info,
+          status: "connected",
+          protocol: info.protocol,
+          host: info.host,
+          port: info.port,
+          username: info.username,
+          profileId: null,
+          profileName: null,
+          remoteError: null,
+        }));
+        await setActiveSession(info.sessionId).catch(() => {});
+        await loadRemoteForTab(tabId, info.sessionId, info.initialRemotePath);
       } catch (err) {
-        setConnError(String(err));
+        const msg = String(err);
+        updateTab(tabId, (t) => ({ ...t, status: "error", remoteError: msg }));
+        setConnError(msg);
       } finally {
         setConnecting(false);
       }
     },
-    [loadRemote],
+    [ensureTargetTab, loadRemoteForTab, updateTab],
   );
 
-  const handleDisconnect = useCallback(async () => {
-    remoteLoadGenRef.current += 1;
-    remotePollErrorsRef.current = 0;
+  const handleConnectFromProfile = useCallback(
+    async (profile: ConnectionProfile, secretOverride: string | null): Promise<void> => {
+      const tabId = ensureTargetTab({
+        protocol: profile.protocol,
+        host: profile.host,
+        port: profile.port,
+        username: profile.username,
+        profileId: profile.id,
+        profileName: profile.name,
+      });
+      setConnecting(true);
+      setConnError(null);
+      try {
+        const outcome = await connectProfile(profile.id, secretOverride);
+        if (outcome.status === "hostKeyPrompt") {
+          updateTab(tabId, (t) => ({ ...t, status: "disconnected" }));
+          setManagerOpen(false);
+          setManagerDraft(null);
+          setHostKeyError(null);
+          setHostKeyPrompt({
+            info: outcome.prompt,
+            retry: () => handleConnectFromProfile(profile, secretOverride),
+          });
+          return;
+        }
+
+        const info = outcome.session;
+        updateTab(tabId, (t) => ({
+          ...t,
+          session: info,
+          status: "connected",
+          protocol: info.protocol,
+          host: info.host,
+          port: info.port,
+          username: info.username,
+          profileId: profile.id,
+          profileName: profile.name,
+          remoteError: null,
+        }));
+        await setActiveSession(info.sessionId).catch(() => {});
+
+        setQuickConnectDraft({
+          protocol: profile.protocol,
+          host: profile.host,
+          port: profile.port,
+          username: profile.username,
+          authType: profile.authType,
+          keyPath: profile.keyPath ?? "",
+          proxyJump: profile.proxyJump ?? "",
+          strictHostKeyChecking: profile.strictHostKeyChecking,
+        });
+        setManagerOpen(false);
+        setManagerDraft(null);
+
+        if (profile.defaultLocalPath) {
+          await loadLocal(profile.defaultLocalPath);
+        }
+        await loadRemoteForTab(
+          tabId,
+          info.sessionId,
+          profile.defaultRemotePath || info.initialRemotePath,
+        );
+
+        try {
+          await refreshProfiles();
+        } catch {
+          // Non-fatal refresh failure
+        }
+      } catch (err) {
+        const msg = String(err);
+        updateTab(tabId, (t) => ({ ...t, status: "error", remoteError: msg }));
+        throw err;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [ensureTargetTab, loadLocal, loadRemoteForTab, refreshProfiles, updateTab],
+  );
+
+  const handleTrustHostKey = useCallback(async (info: HostKeyPromptInfo) => {
+    const retry = hostKeyPrompt?.retry;
+    setHostKeySaving(true);
+    setHostKeyError(null);
     try {
-      await disconnect();
+      await trustHostKey(info.host, info.port, info.keyBase64, info.algorithm);
+      setHostKeyPrompt(null);
+      if (retry) {
+        await retry();
+      }
+    } catch (err) {
+      setHostKeyError(String(err));
     } finally {
-      setSession(null);
-      setActiveProfileId(null);
-      setRemotePath("");
-      setRemoteEntries([]);
-      setRemoteSelected([]);
-      setRemoteError(null);
-      setRemoteEdits([]);
-      setPendingEditPrompts([]);
+      setHostKeySaving(false);
+    }
+  }, [hostKeyPrompt]);
+
+  const handleRejectHostKey = useCallback(() => {
+    setHostKeyPrompt(null);
+    setHostKeyError(null);
+  }, []);
+
+  const handleDisconnect = useCallback(async () => {
+    const tabId = activeTabIdRef.current;
+    const currentSession = sessionRef.current;
+    if (!tabId) return;
+
+    const gen = (remoteLoadGenRef.current.get(tabId) ?? 0) + 1;
+    remoteLoadGenRef.current.set(tabId, gen);
+    remotePollErrorsRef.current = 0;
+
+    try {
+      if (currentSession) {
+        await disconnect(currentSession.sessionId);
+      }
+    } finally {
+      if (currentSession) {
+        const sid = currentSession.sessionId;
+        setRemoteEdits((prev) => prev.filter((e) => e.sessionId !== sid));
+        setPendingEditPrompts((prev) => prev.filter((p) => p.sessionId !== sid));
+      }
+      updateTab(tabId, (t) => ({
+        ...t,
+        session: null,
+        status: "disconnected",
+        remotePath: "",
+        remoteEntries: [],
+        remoteSelected: [],
+        remoteError: null,
+        terminalId: null,
+        terminalOpen: false,
+      }));
+      setCompareActive(false);
+    }
+  }, [updateTab]);
+
+  const handleSelectTab = useCallback((tabId: string) => {
+    setActiveTabId(tabId);
+    const target = tabsRef.current.find((t) => t.id === tabId);
+    if (target?.session) {
+      setActiveSession(target.session.sessionId).catch(() => {});
     }
   }, []);
 
-  // Adaptive background live view for the remote pane.
+  const handleCloseTab = useCallback((tabId: string) => {
+    const target = tabsRef.current.find((t) => t.id === tabId);
+    if (!target) return;
+
+    if (target.session) {
+      const sid = target.session.sessionId;
+      disconnect(sid).catch(() => {});
+      setRemoteEdits((prev) => prev.filter((e) => e.sessionId !== sid));
+      setPendingEditPrompts((prev) => prev.filter((p) => p.sessionId !== sid));
+    }
+
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabIdRef.current === tabId) {
+        const replacement = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveTabId(replacement?.id ?? null);
+        if (replacement?.session) {
+          setActiveSession(replacement.session.sessionId).catch(() => {});
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleNewTab = useCallback(() => {
+    const tab = createEmptyTab();
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    setConnError(null);
+  }, []);
+
+  // Adaptive background live view for the active remote pane.
   useEffect(() => {
     if (!session || !remotePath || !remoteLiveSync) return;
 
@@ -739,47 +1170,12 @@ export default function App() {
 
   async function handleDeleteProfile(id: string): Promise<void> {
     await deleteProfile(id);
-    if (activeProfileId === id) {
-      setActiveProfileId(null);
-    }
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.profileId === id ? { ...t, profileId: null, profileName: null } : t,
+      ),
+    );
     await refreshProfiles();
-  }
-
-  async function handleConnectFromProfile(
-    profile: ConnectionProfile,
-    secretOverride: string | null,
-  ): Promise<void> {
-    setConnecting(true);
-    setConnError(null);
-    try {
-      const info = await connectProfile(profile.id, secretOverride);
-      setSession(info);
-      setActiveProfileId(profile.id);
-      setQuickConnectDraft({
-        protocol: profile.protocol,
-        host: profile.host,
-        port: profile.port,
-        username: profile.username,
-        authType: profile.authType,
-        keyPath: profile.keyPath ?? "",
-        strictHostKeyChecking: profile.strictHostKeyChecking,
-      });
-      setManagerOpen(false);
-      setManagerDraft(null);
-
-      if (profile.defaultLocalPath) {
-        await loadLocal(profile.defaultLocalPath);
-      }
-      await loadRemote(profile.defaultRemotePath || info.initialRemotePath);
-
-      try {
-        await refreshProfiles();
-      } catch {
-        // Non-fatal refresh failure
-      }
-    } finally {
-      setConnecting(false);
-    }
   }
 
   const handleOpenManager = useCallback(() => {
@@ -800,28 +1196,195 @@ export default function App() {
     setManagerOpen(true);
   }, []);
 
+  const promptConflict = useCallback((info: ConflictInfo) => {
+    return new Promise<{ action: ConflictAction; applyToAll: boolean } | null>(
+      (resolve) => {
+        conflictResolverRef.current = resolve;
+        setConflictInfo(info);
+      },
+    );
+  }, []);
+
+  const handleConflictResolve = useCallback(
+    (action: ConflictAction, applyToAll: boolean) => {
+      const resolver = conflictResolverRef.current;
+      conflictResolverRef.current = null;
+      setConflictInfo(null);
+      resolver?.({ action, applyToAll });
+    },
+    [],
+  );
+
+  const handleConflictCancel = useCallback(() => {
+    const resolver = conflictResolverRef.current;
+    conflictResolverRef.current = null;
+    setConflictInfo(null);
+    resolver?.(null);
+  }, []);
+
+  const resolveBatchConflicts = useCallback(
+    async (
+      direction: TransferDirection,
+      currentSession: SessionInfo,
+      items: Array<{
+        entry: FileEntry;
+        localPath: string;
+        remotePath: string;
+      }>,
+      overridePolicy?: ConflictPolicy,
+    ): Promise<
+      Array<{
+        entry: FileEntry;
+        localPath: string;
+        remotePath: string;
+        conflictPolicy: ConflictPolicy;
+        offset: number | null;
+      }>
+    > => {
+      const policy = overridePolicy ?? settingsRef.current.defaultConflictPolicy ?? "ask";
+      if (policy !== "ask") {
+        return items.map((item) => ({
+          ...item,
+          conflictPolicy: policy,
+          offset: null,
+        }));
+      }
+
+      const resolved: Array<{
+        entry: FileEntry;
+        localPath: string;
+        remotePath: string;
+        conflictPolicy: ConflictPolicy;
+        offset: number | null;
+      }> = [];
+      let applyAllAction: ConflictAction | null = null;
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.entry.isDir) {
+          resolved.push({
+            ...item,
+            conflictPolicy: "overwrite",
+            offset: null,
+          });
+          continue;
+        }
+
+        let destEntry: FileEntry | null = null;
+        try {
+          destEntry =
+            direction === "upload"
+              ? await statRemoteEntry(item.remotePath, currentSession.sessionId)
+              : await statLocalEntry(item.localPath);
+        } catch {
+          destEntry = null;
+        }
+
+        if (!destEntry || destEntry.isDir) {
+          resolved.push({
+            ...item,
+            conflictPolicy: "overwrite",
+            offset: null,
+          });
+          continue;
+        }
+
+        let chosen: ConflictAction;
+        if (applyAllAction) {
+          chosen = applyAllAction;
+        } else {
+          const supportsResume =
+            currentSession.protocol === "sftp" &&
+            destEntry.size > 0 &&
+            destEntry.size < item.entry.size;
+          const answer = await promptConflict({
+            fileName: item.entry.name,
+            direction,
+            localPath: item.localPath,
+            remotePath: item.remotePath,
+            localSize: direction === "upload" ? item.entry.size : destEntry.size,
+            localModifiedMs:
+              direction === "upload" ? item.entry.modifiedMs : destEntry.modifiedMs,
+            remoteSize: direction === "upload" ? destEntry.size : item.entry.size,
+            remoteModifiedMs:
+              direction === "upload" ? destEntry.modifiedMs : item.entry.modifiedMs,
+            supportsResume,
+            remainingCount: items.length - i - 1,
+          });
+          if (!answer) {
+            break;
+          }
+          chosen = answer.action;
+          if (answer.applyToAll) {
+            applyAllAction = answer.action;
+          }
+        }
+
+        if (chosen === "skip") {
+          continue;
+        }
+        const canResumeThis =
+          chosen === "resume" &&
+          currentSession.protocol === "sftp" &&
+          destEntry.size > 0 &&
+          destEntry.size < item.entry.size;
+        resolved.push({
+          ...item,
+          conflictPolicy: canResumeThis ? "resume" : conflictActionToPolicy(chosen),
+          offset: canResumeThis ? destEntry.size : null,
+        });
+      }
+
+      return resolved;
+    },
+    [promptConflict],
+  );
+
   const handleUpload = useCallback(
-    async (entries: FileEntry[], targetRemoteDir?: string) => {
+    async (
+      entries: FileEntry[],
+      targetRemoteDir?: string,
+      overridePolicy?: ConflictPolicy,
+    ) => {
       const currentSession = sessionRef.current;
-      if (!currentSession || entries.length === 0) return;
+      const tabId = activeTabIdRef.current;
+      if (!currentSession || !tabId || entries.length === 0) return;
       const baseRemote = targetRemoteDir || remotePathRef.current || "/";
-      const jobs = entries.map((entry) => ({
-        id: crypto.randomUUID(),
+
+      const planned = entries.map((entry) => ({
         entry,
-        targetRemote: joinPath(baseRemote, entry.name, "remote"),
+        localPath: entry.path,
+        remotePath: joinPath(baseRemote, entry.name, "remote"),
+      }));
+
+      const approved = await resolveBatchConflicts(
+        "upload",
+        currentSession,
+        planned,
+        overridePolicy,
+      );
+      if (approved.length === 0) return;
+
+      const jobs = approved.map((item) => ({
+        id: crypto.randomUUID(),
+        ...item,
       }));
 
       // Immediately show "Preparing transfer…" placeholders before the IPC call returns.
       setTransfers((prev) => [
-        ...jobs.map<TransferRecord>(({ id, entry, targetRemote }) => ({
+        ...jobs.map<TransferRecord>(({ id, entry, localPath: lp, remotePath: rp }) => ({
           id,
           direction: "upload",
           protocol: currentSession.protocol,
-          localPath: entry.path,
-          remotePath: targetRemote,
+          localPath: lp,
+          remotePath: rp,
           isDir: entry.isDir,
+          sessionId: currentSession.sessionId,
           totalBytes: entry.isDir ? 0 : entry.size,
           transferredBytes: 0,
+          speedBytesPerSec: 0,
+          etaSecs: null,
+          canResume: currentSession.protocol === "sftp" && !entry.isDir,
           filesTotal: entry.isDir ? 0 : null,
           filesCompleted: entry.isDir ? 0 : null,
           currentFile: "Preparing transfer…",
@@ -832,13 +1395,16 @@ export default function App() {
       ]);
 
       const results = await Promise.allSettled(
-        jobs.map(({ id, entry, targetRemote }) =>
+        jobs.map(({ id, entry, localPath: lp, remotePath: rp, conflictPolicy, offset }) =>
           transferFile({
             id,
             direction: "upload",
-            localPath: entry.path,
-            remotePath: targetRemote,
+            localPath: lp,
+            remotePath: rp,
             isDir: entry.isDir,
+            sessionId: currentSession.sessionId,
+            conflictPolicy,
+            offset,
           }).finally(() => {
             if ((remotePathRef.current || "/") === baseRemote) {
               void refreshRemoteSilent();
@@ -854,37 +1420,59 @@ export default function App() {
         setConnError(String(firstFailure.reason));
       }
 
-      if ((remotePathRef.current || "/") === baseRemote) {
-        await loadRemote(baseRemote);
+      if (activeTabIdRef.current === tabId && (remotePathRef.current || "/") === baseRemote) {
+        await loadRemoteForTab(tabId, currentSession.sessionId, baseRemote);
       }
       const updated = await listTransfers();
       setTransfers(updated);
     },
-    [loadRemote, refreshRemoteSilent],
+    [loadRemoteForTab, refreshRemoteSilent, resolveBatchConflicts],
   );
 
   const handleDownload = useCallback(
-    async (entries: FileEntry[], targetLocalDir?: string) => {
+    async (
+      entries: FileEntry[],
+      targetLocalDir?: string,
+      overridePolicy?: ConflictPolicy,
+    ) => {
       const currentSession = sessionRef.current;
       if (!currentSession || entries.length === 0) return;
       const baseLocal = targetLocalDir || localPathRef.current || "/";
-      const jobs = entries.map((entry) => ({
-        id: crypto.randomUUID(),
+
+      const planned = entries.map((entry) => ({
         entry,
-        targetLocal: joinPath(baseLocal, entry.name, "local"),
+        localPath: joinPath(baseLocal, entry.name, "local"),
+        remotePath: entry.path,
+      }));
+
+      const approved = await resolveBatchConflicts(
+        "download",
+        currentSession,
+        planned,
+        overridePolicy,
+      );
+      if (approved.length === 0) return;
+
+      const jobs = approved.map((item) => ({
+        id: crypto.randomUUID(),
+        ...item,
       }));
 
       // Immediately show "Preparing transfer…" placeholders before the IPC call returns.
       setTransfers((prev) => [
-        ...jobs.map<TransferRecord>(({ id, entry, targetLocal }) => ({
+        ...jobs.map<TransferRecord>(({ id, entry, localPath: lp, remotePath: rp }) => ({
           id,
           direction: "download",
           protocol: currentSession.protocol,
-          localPath: targetLocal,
-          remotePath: entry.path,
+          localPath: lp,
+          remotePath: rp,
           isDir: entry.isDir,
+          sessionId: currentSession.sessionId,
           totalBytes: entry.isDir ? 0 : entry.size,
           transferredBytes: 0,
+          speedBytesPerSec: 0,
+          etaSecs: null,
+          canResume: currentSession.protocol === "sftp" && !entry.isDir,
           filesTotal: entry.isDir ? 0 : null,
           filesCompleted: entry.isDir ? 0 : null,
           currentFile: "Preparing transfer…",
@@ -895,13 +1483,16 @@ export default function App() {
       ]);
 
       const results = await Promise.allSettled(
-        jobs.map(({ id, entry, targetLocal }) =>
+        jobs.map(({ id, entry, localPath: lp, remotePath: rp, conflictPolicy, offset }) =>
           transferFile({
             id,
             direction: "download",
-            localPath: targetLocal,
-            remotePath: entry.path,
+            localPath: lp,
+            remotePath: rp,
             isDir: entry.isDir,
+            sessionId: currentSession.sessionId,
+            conflictPolicy,
+            offset,
           }),
         ),
       );
@@ -919,7 +1510,40 @@ export default function App() {
       const updated = await listTransfers();
       setTransfers(updated);
     },
-    [loadLocal],
+    [loadLocal, resolveBatchConflicts],
+  );
+
+  const handleCancelTransfer = useCallback(async (id: string) => {
+    try {
+      await cancelTransfer(id);
+    } catch (err) {
+      setConnError(String(err));
+    }
+  }, []);
+
+  const handleRetryTransfer = useCallback(
+    async (item: TransferRecord, resume: boolean) => {
+      setConnError(null);
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === item.id ? { ...t, status: "preparing", error: null } : t,
+        ),
+      );
+      try {
+        await retryTransfer(item.id, resume ? item.transferredBytes : 0);
+      } catch (err) {
+        setConnError(String(err));
+      } finally {
+        const updated = await listTransfers().catch(() => null);
+        if (updated) setTransfers(updated);
+        if (item.direction === "upload") {
+          void refreshRemoteSilent();
+        } else if (localPathRef.current) {
+          void loadLocal(localPathRef.current);
+        }
+      }
+    },
+    [loadLocal, refreshRemoteSilent],
   );
 
   const handleMoveEntries = useCallback(
@@ -935,6 +1559,7 @@ export default function App() {
       );
       if (movable.length === 0) return;
 
+      const currentSession = sessionRef.current;
       setConnError(null);
       const errors: string[] = [];
       for (const entry of movable) {
@@ -943,7 +1568,7 @@ export default function App() {
           if (side === "local") {
             await renameLocalEntry(entry.path, dest);
           } else {
-            await renameRemoteEntry(entry.path, dest);
+            await renameRemoteEntry(entry.path, dest, currentSession?.sessionId);
           }
         } catch (err) {
           errors.push(String(err));
@@ -1074,24 +1699,36 @@ export default function App() {
   }, [handleUpload, loadLocal]);
 
   const handleEditRemoteFile = useCallback(async (entry: FileEntry) => {
-    if (!sessionRef.current || entry.isDir) return;
+    const currentSession = sessionRef.current;
+    if (!currentSession || entry.isDir) return;
     setConnError(null);
     try {
-      const editSession = await openRemoteFileForEdit(entry.path);
+      const editSession = await openRemoteFileForEdit(
+        entry.path,
+        currentSession.sessionId,
+      );
       setRemoteEdits((prev) => [...prev, editSession]);
     } catch (err) {
       setConnError(String(err));
     }
   }, []);
 
-  async function handleSaveRemoteEditById(editId: string, remoteFilePath: string) {
+  async function handleSaveRemoteEditById(
+    editId: string,
+    remoteFilePath: string,
+    sessionId: string,
+  ) {
     setSavingEditId(editId);
     setConnError(null);
     try {
-      await saveRemoteEdit(editId);
+      await saveRemoteEdit(editId, sessionId);
       setPendingEditPrompts((prev) => prev.filter((p) => p.editId !== editId));
       const parent = getParentPath(remoteFilePath, "remote");
-      if (remotePath && (remotePath === parent || remotePath === parent + "/")) {
+      if (
+        sessionRef.current?.sessionId === sessionId &&
+        remotePath &&
+        (remotePath === parent || remotePath === parent + "/")
+      ) {
         await loadRemote(remotePath);
       }
     } catch (err) {
@@ -1114,9 +1751,228 @@ export default function App() {
     setPendingEditPrompts((prev) => prev.filter((p) => p.editId !== editId));
   }
 
+  // Quick Preview (local & remote)
+  const handleQuickPreview = useCallback(
+    async (side: "local" | "remote", entry: FileEntry) => {
+      if (entry.isDir) return;
+      const currentSession = sessionRef.current;
+      if (side === "remote" && !currentSession) return;
+
+      setPreviewState({
+        fileName: entry.name,
+        filePath: entry.path,
+        side,
+        entry,
+        preview: null,
+        loading: true,
+        error: null,
+      });
+
+      try {
+        const preview =
+          side === "local"
+            ? await previewLocalFile(entry.path)
+            : await previewRemoteFile(entry.path, currentSession?.sessionId);
+        setPreviewState((prev) =>
+          prev && prev.filePath === entry.path
+            ? { ...prev, preview, loading: false }
+            : prev,
+        );
+      } catch (err) {
+        setPreviewState((prev) =>
+          prev && prev.filePath === entry.path
+            ? { ...prev, loading: false, error: String(err) }
+            : prev,
+        );
+      }
+    },
+    [],
+  );
+
+  const handleLocalQuickPreview = useCallback(
+    (entry: FileEntry) => void handleQuickPreview("local", entry),
+    [handleQuickPreview],
+  );
+  const handleRemoteQuickPreview = useCallback(
+    (entry: FileEntry) => void handleQuickPreview("remote", entry),
+    [handleQuickPreview],
+  );
+
+  // Remote Permissions (chmod)
+  const handleRequestPermissions = useCallback((entry: FileEntry) => {
+    setPermissionsTarget(entry);
+  }, []);
+
+  const handleApplyPermissions = useCallback(
+    async (modeOctal: string, recursive: boolean) => {
+      const target = permissionsTarget;
+      const currentSession = sessionRef.current;
+      if (!target || !currentSession) return;
+      await chmodRemoteEntry(
+        target.path,
+        modeOctal,
+        recursive,
+        currentSession.sessionId,
+      );
+      await loadRemote(remotePathRef.current || "/");
+    },
+    [loadRemote, permissionsTarget],
+  );
+
+  // Remote Compress & Extract
+  const handleRequestCompress = useCallback(
+    (entries: FileEntry[], format: ArchiveFormat) => {
+      const currentSession = sessionRef.current;
+      const baseDir = remotePathRef.current || "/";
+      if (!currentSession || entries.length === 0) return;
+
+      const defaultBase =
+        entries.length === 1 ? entries[0].name : getBaseName(baseDir) || "archive";
+      const defaultName = `${defaultBase}.${format}`;
+
+      setDialog({
+        mode: "input",
+        title: `Compress to .${format}`,
+        label: "Archive file name",
+        initialValue: defaultName,
+        placeholder: defaultName,
+        confirmLabel: "Compress",
+        onConfirm: async (rawName) => {
+          const archiveName = validateEntryName(rawName);
+          await compressRemoteEntries(
+            baseDir,
+            entries.map((e) => e.name),
+            archiveName,
+            format,
+            currentSession.sessionId,
+          );
+          await loadRemote(baseDir);
+        },
+      });
+    },
+    [loadRemote],
+  );
+
+  const handleRequestExtract = useCallback(
+    async (entry: FileEntry) => {
+      const currentSession = sessionRef.current;
+      const destDir = remotePathRef.current || "/";
+      if (!currentSession || entry.isDir) return;
+      setConnError(null);
+      try {
+        await extractRemoteArchive(entry.path, destDir, currentSession.sessionId);
+        await loadRemote(destDir);
+      } catch (err) {
+        setConnError(String(err));
+      }
+    },
+    [loadRemote],
+  );
+
+  // Compare & Sync
+  const handleOpenSync = useCallback(() => {
+    setCompareActive(true);
+    setSyncModalOpen(true);
+  }, []);
+
+  const handleRunSync = useCallback(
+    async (actions: SyncActionItem[]) => {
+      const currentSession = sessionRef.current;
+      if (!currentSession || actions.length === 0) return;
+
+      const toUpload: FileEntry[] = [];
+      const toDownload: FileEntry[] = [];
+
+      for (const action of actions) {
+        if (action.direction === "upload") {
+          const existing = localEntries.find((e) => e.path === action.localPath);
+          if (existing) toUpload.push(existing);
+        } else {
+          const existing = remoteEntries.find((e) => e.path === action.remotePath);
+          if (existing) toDownload.push(existing);
+        }
+      }
+
+      if (toUpload.length > 0) {
+        await handleUpload(toUpload, remotePathRef.current || "/", "overwrite");
+      }
+      if (toDownload.length > 0) {
+        await handleDownload(toDownload, localPathRef.current || "/", "overwrite");
+      }
+      setSyncModalOpen(false);
+    },
+    [handleDownload, handleUpload, localEntries, remoteEntries],
+  );
+
+  // Terminal drawer
+  const handleToggleTerminal = useCallback(async () => {
+    const tabId = activeTabIdRef.current;
+    const currentTab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tabId || !currentTab || !currentTab.session) return;
+
+    if (currentTab.terminalOpen) {
+      updateTab(tabId, (t) => ({ ...t, terminalOpen: false }));
+      return;
+    }
+
+    setTerminalMounted(true);
+    updateTab(tabId, (t) => ({ ...t, terminalOpen: true }));
+    if (!currentTab.terminalId) {
+      try {
+        const termId = await openTerminal(
+          80,
+          24,
+          currentTab.remotePath || null,
+          currentTab.session.sessionId,
+        );
+        updateTab(tabId, (t) => ({ ...t, terminalId: termId }));
+      } catch (err) {
+        setConnError(String(err));
+      }
+    }
+  }, [updateTab]);
+
+  const handleCloseTerminalDrawer = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    if (!tabId) return;
+    updateTab(tabId, (t) => ({ ...t, terminalOpen: false }));
+  }, [updateTab]);
+
+  const handleSendTerminalInput = useCallback((termId: string, data: string) => {
+    void writeTerminal(termId, data);
+  }, []);
+
+  const handleResizeTerminal = useCallback(
+    (termId: string, cols: number, rows: number) => {
+      void resizeTerminal(termId, cols, rows);
+    },
+    [],
+  );
+
+  const handleSyncTerminalDir = useCallback((dir: string) => {
+    const currentTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+    if (!currentTab?.terminalId || !dir) return;
+    void writeTerminal(currentTab.terminalId, `cd ${shellQuotePosix(dir)}\r`);
+  }, []);
+
+  const handleSubscribeTerminalClosed = useCallback(
+    (handler: (payload: { terminalId: string }) => void) => {
+      return onTerminalClosed((payload) => {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.terminalId === payload.terminalId ? { ...t, terminalId: null } : t,
+          ),
+        );
+        handler(payload);
+      });
+    },
+    [],
+  );
+
   const requestNewFolder = useCallback(
     (side: "local" | "remote") => {
       const baseDir = side === "local" ? localPathRef.current : remotePathRef.current;
+      const currentSession = sessionRef.current;
       setDialog({
         mode: "input",
         title: side === "local" ? "New Local Folder" : "New Remote Folder",
@@ -1131,7 +1987,7 @@ export default function App() {
             await createLocalDir(target);
             await loadLocal(baseDir || "/");
           } else {
-            await createRemoteDir(target);
+            await createRemoteDir(target, currentSession?.sessionId);
             await loadRemote(baseDir || "/");
           }
         },
@@ -1142,6 +1998,7 @@ export default function App() {
 
   const requestRename = useCallback(
     (side: "local" | "remote", entry: FileEntry) => {
+      const currentSession = sessionRef.current;
       setDialog({
         mode: "input",
         title: entry.isDir ? "Rename Folder" : "Rename File",
@@ -1157,7 +2014,7 @@ export default function App() {
             await renameLocalEntry(entry.path, target);
             await loadLocal(localPathRef.current || parent);
           } else {
-            await renameRemoteEntry(entry.path, target);
+            await renameRemoteEntry(entry.path, target, currentSession?.sessionId);
             await loadRemote(remotePathRef.current || parent);
           }
         },
@@ -1169,6 +2026,8 @@ export default function App() {
   const requestDelete = useCallback(
     (side: "local" | "remote", entries: FileEntry[]) => {
       if (entries.length === 0) return;
+      const currentSession = sessionRef.current;
+      const tabId = activeTabIdRef.current;
       const isSingle = entries.length === 1;
       const hasDirs = entries.some((e) => e.isDir);
       const targets = entries.map((e) => ({ path: e.path, isDir: e.isDir }));
@@ -1207,17 +2066,23 @@ export default function App() {
         danger: true,
         onConfirm: () => {
           const deletedSet = new Set(entries.map((e) => e.path));
-          // Run asynchronously so the dialog closes immediately and the progress bar is visible.
           const runDelete = async () => {
             try {
               if (side === "local") {
                 await deleteLocalEntries(targets);
                 setLocalSelected((prev) => prev.filter((p) => !deletedSet.has(p)));
                 await loadLocal(localPathRef.current || "/");
-              } else {
-                await deleteRemoteEntries(targets);
-                setRemoteSelected((prev) => prev.filter((p) => !deletedSet.has(p)));
-                await loadRemote(remotePathRef.current || "/");
+              } else if (currentSession && tabId) {
+                await deleteRemoteEntries(targets, currentSession.sessionId);
+                updateTab(tabId, (t) => ({
+                  ...t,
+                  remoteSelected: t.remoteSelected.filter((p) => !deletedSet.has(p)),
+                }));
+                await loadRemoteForTab(
+                  tabId,
+                  currentSession.sessionId,
+                  remotePathRef.current || "/",
+                );
               }
             } catch (err) {
               setConnError(String(err));
@@ -1227,7 +2092,7 @@ export default function App() {
         },
       });
     },
-    [loadLocal, loadRemote],
+    [loadLocal, loadRemoteForTab, updateTab],
   );
 
   const handleRequestLocalNewFolder = useCallback(
@@ -1428,9 +2293,31 @@ export default function App() {
     [queueHeight],
   );
 
-  const activeProfileName =
-    profiles.find((p) => p.id === activeProfileId)?.name ?? null;
+  const sessionTabs: SessionTab[] = useMemo(
+    () =>
+      tabs.map((t) => ({
+        id: t.id,
+        protocol: t.protocol,
+        status: t.status,
+        username: t.username,
+        host: t.host,
+        port: t.port,
+        profileName: t.profileName,
+        error: t.remoteError,
+      })),
+    [tabs],
+  );
+
+  const compareMap = useMemo(() => {
+    if (!compareActive || !session) return undefined;
+    return compareDirectories(localEntries, remoteEntries).byName;
+  }, [compareActive, session, localEntries, remoteEntries]);
+
+  const activeProfileName = activeTab?.profileName ?? null;
   const activeEditPrompt = pendingEditPrompts[0] ?? null;
+  const terminalLabel = session
+    ? activeProfileName || `${session.username}@${session.host}`
+    : "Disconnected";
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
@@ -1442,13 +2329,32 @@ export default function App() {
         profileCount={profiles.length}
         activeProfileName={activeProfileName}
         selectedDraft={quickConnectDraft}
+        terminalOpen={Boolean(activeTab?.terminalOpen)}
+        compareActive={compareActive}
         onThemeChange={setTheme}
         onOpenManager={handleOpenManager}
         onOpenSettings={handleOpenSettings}
+        onOpenSync={handleOpenSync}
+        onToggleTerminal={handleToggleTerminal}
         onSaveCurrentAsProfile={handleSaveCurrentAsProfile}
         onDismissError={handleDismissError}
         onConnect={handleConnect}
         onDisconnect={handleDisconnect}
+      />
+
+      {availableUpdate && (
+        <UpdateBanner
+          update={availableUpdate}
+          onDismiss={() => setAvailableUpdate(null)}
+        />
+      )}
+
+      <SessionTabBar
+        tabs={sessionTabs}
+        activeTabId={activeTabId}
+        onSelectTab={handleSelectTab}
+        onCloseTab={handleCloseTab}
+        onNewTab={handleNewTab}
       />
 
       <main
@@ -1462,6 +2368,7 @@ export default function App() {
           title="Local"
           side="local"
           currentPath={localPath}
+          sessionKey="local"
           entries={localEntries}
           selectedPaths={localSelected}
           loading={localLoading}
@@ -1473,6 +2380,7 @@ export default function App() {
           externalDropFolderPath={
             externalDropTarget?.side === "local" ? externalDropTarget.folderPath : null
           }
+          compareMap={compareMap}
           onDragStartEntries={setActiveDrag}
           onDragEndEntries={handleClearActiveDrag}
           onDropEntries={handleLocalDrop}
@@ -1480,6 +2388,7 @@ export default function App() {
           onRefresh={handleLocalRefresh}
           onSelectPaths={setLocalSelected}
           onTransfer={handleUpload}
+          onQuickPreview={handleLocalQuickPreview}
           onOpenContextMenu={openContextMenu}
           onRequestNewFolder={handleRequestLocalNewFolder}
           onRequestRename={handleRequestLocalRename}
@@ -1509,6 +2418,7 @@ export default function App() {
           title="Remote"
           side="remote"
           currentPath={remotePath}
+          sessionKey={activeTabId ?? "none"}
           entries={remoteEntries}
           selectedPaths={remoteSelected}
           loading={remoteLoading}
@@ -1520,6 +2430,7 @@ export default function App() {
           externalDropFolderPath={
             externalDropTarget?.side === "remote" ? externalDropTarget.folderPath : null
           }
+          compareMap={compareMap}
           onDragStartEntries={setActiveDrag}
           onDragEndEntries={handleClearActiveDrag}
           onDropEntries={handleRemoteDrop}
@@ -1528,6 +2439,10 @@ export default function App() {
           onSelectPaths={setRemoteSelected}
           onTransfer={handleDownload}
           onEditRemoteFile={handleEditRemoteFile}
+          onQuickPreview={handleRemoteQuickPreview}
+          onRequestPermissions={handleRequestPermissions}
+          onRequestCompress={handleRequestCompress}
+          onRequestExtract={handleRequestExtract}
           onOpenContextMenu={openContextMenu}
           onRequestNewFolder={handleRequestRemoteNewFolder}
           onRequestRename={handleRequestRemoteRename}
@@ -1555,7 +2470,13 @@ export default function App() {
               <button
                 type="button"
                 disabled={savingEditId === edit.editId}
-                onClick={() => handleSaveRemoteEditById(edit.editId, edit.remotePath)}
+                onClick={() =>
+                  handleSaveRemoteEditById(
+                    edit.editId,
+                    edit.remotePath,
+                    edit.sessionId,
+                  )
+                }
                 title="Upload changes to server now"
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:text-blue-300 dark:hover:bg-blue-900/50"
               >
@@ -1584,6 +2505,24 @@ export default function App() {
         deletions={deletions}
         onDismiss={handleDismissDeletion}
       />
+
+      {terminalMounted && (
+        <Suspense fallback={null}>
+          <TerminalDrawer
+            isOpen={Boolean(activeTab?.terminalOpen && session)}
+            terminalId={activeTab?.terminalId ?? null}
+            sessionLabel={terminalLabel}
+            remotePath={remotePath}
+            connected={session !== null}
+            onSendInput={handleSendTerminalInput}
+            onResize={handleResizeTerminal}
+            onClose={handleCloseTerminalDrawer}
+            onSyncDir={handleSyncTerminalDir}
+            onSubscribeData={onTerminalData}
+            onSubscribeClosed={handleSubscribeTerminalClosed}
+          />
+        </Suspense>
+      )}
 
       <div
         role="separator"
@@ -1614,6 +2553,8 @@ export default function App() {
           onOpenSettings={handleOpenSettings}
           onOpenContextMenu={openContextMenu}
           onClearCompleted={handleClearCompletedTransfers}
+          onCancelTransfer={handleCancelTransfer}
+          onRetryTransfer={handleRetryTransfer}
           onCopyText={copyText}
         />
       </div>
@@ -1638,6 +2579,61 @@ export default function App() {
         settings={settings}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
+        onUpdateFound={(update) => setAvailableUpdate(update)}
+      />
+
+      <HostKeyDialog
+        info={hostKeyPrompt?.info ?? null}
+        saving={hostKeySaving}
+        error={hostKeyError}
+        onTrust={handleTrustHostKey}
+        onReject={handleRejectHostKey}
+      />
+
+      <ConflictDialog
+        conflict={conflictInfo}
+        onResolve={handleConflictResolve}
+        onCancel={handleConflictCancel}
+      />
+
+      <SyncModal
+        isOpen={syncModalOpen}
+        localPath={localPath}
+        remotePath={remotePath}
+        localEntries={localEntries}
+        remoteEntries={remoteEntries}
+        onClose={() => setSyncModalOpen(false)}
+        onSync={handleRunSync}
+      />
+
+      <PermissionsDialog
+        isOpen={permissionsTarget !== null}
+        targetName={permissionsTarget?.name ?? ""}
+        targetPath={permissionsTarget?.path ?? ""}
+        isDir={Boolean(permissionsTarget?.isDir)}
+        initialMode={permissionsTarget?.permissions}
+        onApply={handleApplyPermissions}
+        onClose={() => setPermissionsTarget(null)}
+      />
+
+      <QuickPreviewModal
+        isOpen={previewState !== null}
+        fileName={previewState?.fileName ?? ""}
+        filePath={previewState?.filePath ?? ""}
+        side={previewState?.side ?? "local"}
+        preview={previewState?.preview ?? null}
+        loading={Boolean(previewState?.loading)}
+        error={previewState?.error ?? null}
+        onClose={() => setPreviewState(null)}
+        onEditInEditor={
+          previewState?.side === "remote"
+            ? () => {
+                const entry = previewState.entry;
+                setPreviewState(null);
+                void handleEditRemoteFile(entry);
+              }
+            : undefined
+        }
       />
 
       {activeEditPrompt && (
@@ -1689,6 +2685,7 @@ export default function App() {
                     handleSaveRemoteEditById(
                       activeEditPrompt.editId,
                       activeEditPrompt.remotePath,
+                      activeEditPrompt.sessionId,
                     )
                   }
                   className="flex h-8 items-center gap-1.5 rounded-md bg-blue-600 px-3.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-60"

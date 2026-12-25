@@ -1,14 +1,38 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { FileCode2, FolderOpen, Layers, Loader2, Save, Settings, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  FileCode2,
+  FolderOpen,
+  Layers,
+  Loader2,
+  Save,
+  Settings,
+  X,
+} from "lucide-react";
 import { pickEditorExecutable } from "../api/tauri";
-import type { AppSettings } from "../types/transfer";
+import {
+  checkForUpdateWithStatus,
+  type UpdateCheckStatus,
+  type UpdateInfo,
+} from "../api/updater";
+import type { AppSettings, ConflictPolicy } from "../types/transfer";
 
 interface SettingsModalProps {
   isOpen: boolean;
   settings: AppSettings;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<AppSettings>;
+  onUpdateFound?: (update: UpdateInfo) => void;
 }
+
+const CONFLICT_POLICY_OPTIONS: { value: ConflictPolicy; label: string }[] = [
+  { value: "ask", label: "Ask every time" },
+  { value: "overwrite", label: "Overwrite" },
+  { value: "skip", label: "Skip" },
+  { value: "overwriteNewerOrDifferent", label: "Overwrite if Newer or Different" },
+  { value: "resume", label: "Resume partial transfers" },
+];
 
 const EDITOR_PRESETS: { label: string; value: string }[] = [
   { label: "System Default", value: "" },
@@ -21,18 +45,33 @@ const EDITOR_PRESETS: { label: string; value: string }[] = [
 
 const CONCURRENCY_PRESETS = [1, 2, 4, 8, 12];
 
-export function SettingsModal({ isOpen, settings, onClose, onSave }: SettingsModalProps) {
+export function SettingsModal({
+  isOpen,
+  settings,
+  onClose,
+  onSave,
+  onUpdateFound,
+}: SettingsModalProps) {
   const [editor, setEditor] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(4);
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>("ask");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<{
+    kind: UpdateCheckStatus;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setEditor(settings.defaultEditor ?? "");
     setMaxConcurrent(settings.maxConcurrentTransfers || 4);
+    setConflictPolicy(settings.defaultConflictPolicy ?? "ask");
     setError(null);
     setSaving(false);
+    setCheckingUpdate(false);
+    setUpdateStatus(null);
   }, [isOpen, settings]);
 
   useEffect(() => {
@@ -58,6 +97,25 @@ export function SettingsModal({ isOpen, settings, onClose, onSave }: SettingsMod
     setMaxConcurrent(Math.min(16, Math.max(1, Math.round(raw))));
   }
 
+  async function handleCheckUpdates() {
+    setCheckingUpdate(true);
+    setUpdateStatus(null);
+    try {
+      const result = await checkForUpdateWithStatus();
+      setUpdateStatus({ kind: result.status, message: result.message });
+      if (result.status === "available" && result.update && onUpdateFound) {
+        onUpdateFound(result.update);
+      }
+    } catch (err) {
+      setUpdateStatus({
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
@@ -66,6 +124,7 @@ export function SettingsModal({ isOpen, settings, onClose, onSave }: SettingsMod
       await onSave({
         defaultEditor: editor.trim() || null,
         maxConcurrentTransfers: Math.min(16, Math.max(1, maxConcurrent)),
+        defaultConflictPolicy: conflictPolicy,
       });
       onClose();
     } catch (err) {
@@ -171,6 +230,79 @@ export function SettingsModal({ isOpen, settings, onClose, onSave }: SettingsMod
               transfers. Most SSH servers allow up to 8–10 simultaneous channels per
               session.
             </p>
+          </div>
+
+          <div className="h-px bg-zinc-200 dark:bg-zinc-800" />
+
+          {/* Default Conflict Policy section */}
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
+              <label
+                htmlFor="settings-conflict-policy"
+                className="text-xs font-semibold text-zinc-900 dark:text-zinc-100"
+              >
+                Default Conflict Policy
+              </label>
+            </div>
+            <select
+              id="settings-conflict-policy"
+              value={conflictPolicy}
+              onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
+              className="h-8.5 w-full rounded-md border border-zinc-300 bg-white px-2.5 text-xs text-zinc-900 focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            >
+              {CONFLICT_POLICY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              Controls what happens when uploading or downloading a file that already exists
+              at the destination.
+            </p>
+          </div>
+
+          <div className="h-px bg-zinc-200 dark:bg-zinc-800" />
+
+          {/* Updates section */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <ArrowUpCircle className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  Application Updates
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={handleCheckUpdates}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowUpCircle className="h-3.5 w-3.5" />
+                )}
+                {checkingUpdate ? "Checking…" : "Check for Updates"}
+              </button>
+            </div>
+            {updateStatus && (
+              <p
+                className={`text-[11px] ${
+                  updateStatus.kind === "available"
+                    ? "font-medium text-blue-600 dark:text-blue-400"
+                    : updateStatus.kind === "up-to-date"
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : updateStatus.kind === "error"
+                        ? "text-rose-600 dark:text-rose-400"
+                        : "text-zinc-500 dark:text-zinc-400"
+                }`}
+              >
+                {updateStatus.message}
+              </p>
+            )}
           </div>
 
           <div className="h-px bg-zinc-200 dark:bg-zinc-800" />

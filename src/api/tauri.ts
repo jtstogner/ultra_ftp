@@ -6,13 +6,17 @@ import type {
   AppSettings,
   ConnectionConfig,
   ConnectionProfile,
+  ConnectOutcome,
   DeleteProgressEvent,
   DeleteTarget,
   FileEntry,
+  FilePreview,
+  ImportedSshHost,
   RemoteEditChangedEvent,
   RemoteEditSession,
   SaveProfileInput,
-  SessionInfo,
+  TerminalClosedEvent,
+  TerminalDataEvent,
   ThemePreference,
   TransferProgressEvent,
   TransferRecord,
@@ -35,20 +39,178 @@ export function inspectLocalPaths(paths: string[]): Promise<FileEntry[]> {
   return invoke<FileEntry[]>("inspect_local_paths", { paths });
 }
 
-export function connect(config: ConnectionConfig): Promise<SessionInfo> {
-  return invoke<SessionInfo>("connect", { config });
+export function connect(config: ConnectionConfig): Promise<ConnectOutcome> {
+  return invoke<ConnectOutcome>("connect", { config });
 }
 
-export function disconnect(): Promise<void> {
-  return invoke<void>("disconnect");
+export function disconnect(sessionId?: string | null): Promise<void> {
+  return invoke<void>("disconnect", { sessionId: sessionId ?? null });
 }
 
-export function listRemoteDir(path: string): Promise<FileEntry[]> {
-  return invoke<FileEntry[]>("list_remote_dir", { path });
+export function setActiveSession(sessionId: string): Promise<void> {
+  return invoke<void>("set_active_session", { sessionId });
+}
+
+export function listRemoteDir(
+  path: string,
+  sessionId?: string | null,
+): Promise<FileEntry[]> {
+  return invoke<FileEntry[]>("list_remote_dir", {
+    path,
+    sessionId: sessionId ?? null,
+  });
 }
 
 export function transferFile(request: TransferRequest): Promise<TransferRecord> {
   return invoke<TransferRecord>("transfer_file", { request });
+}
+
+export function cancelTransfer(transferId: string): Promise<boolean> {
+  return invoke<boolean>("cancel_transfer", { transferId });
+}
+
+export function retryTransfer(
+  transferId: string,
+  offset?: number | null,
+): Promise<TransferRecord> {
+  return invoke<TransferRecord>("retry_transfer", {
+    transferId,
+    offset: offset ?? null,
+  });
+}
+
+export function statLocalEntry(path: string): Promise<FileEntry | null> {
+  return invoke<FileEntry | null>("stat_local_entry", { path });
+}
+
+export function statRemoteEntry(
+  path: string,
+  sessionId?: string | null,
+): Promise<FileEntry | null> {
+  return invoke<FileEntry | null>("stat_remote_entry", {
+    path,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function importSshConfig(): Promise<ImportedSshHost[]> {
+  return invoke<ImportedSshHost[]>("import_ssh_config");
+}
+
+export function trustHostKey(
+  host: string,
+  port: number,
+  keyBase64: string,
+  algorithm: string,
+): Promise<void> {
+  return invoke<void>("trust_host_key", {
+    host,
+    port,
+    keyBase64,
+    algorithm,
+  });
+}
+
+export function chmodRemoteEntry(
+  path: string,
+  modeOctal: string,
+  recursive: boolean,
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("chmod_remote_entry", {
+    path,
+    modeOctal,
+    recursive,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function previewLocalFile(path: string): Promise<FilePreview> {
+  return invoke<FilePreview>("preview_local_file", { path });
+}
+
+export function previewRemoteFile(
+  path: string,
+  sessionId?: string | null,
+): Promise<FilePreview> {
+  return invoke<FilePreview>("preview_remote_file", {
+    path,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function compressRemoteEntries(
+  baseDir: string,
+  names: string[],
+  archiveName: string,
+  format: string,
+  sessionId?: string | null,
+): Promise<string> {
+  return invoke<string>("compress_remote_entries", {
+    baseDir,
+    names,
+    archiveName,
+    format,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function extractRemoteArchive(
+  archivePath: string,
+  destDir: string,
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("extract_remote_archive", {
+    archivePath,
+    destDir,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function openTerminal(
+  cols: number,
+  rows: number,
+  initialDir?: string | null,
+  sessionId?: string | null,
+): Promise<string> {
+  return invoke<string>("open_terminal", {
+    cols,
+    rows,
+    initialDir: initialDir ?? null,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function writeTerminal(terminalId: string, data: string): Promise<void> {
+  return invoke<void>("write_terminal", { terminalId, data });
+}
+
+export function resizeTerminal(
+  terminalId: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  return invoke<void>("resize_terminal", { terminalId, cols, rows });
+}
+
+export function closeTerminal(terminalId: string): Promise<void> {
+  return invoke<void>("close_terminal", { terminalId });
+}
+
+export function onTerminalData(
+  handler: (event: TerminalDataEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TerminalDataEvent>("terminal://data", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onTerminalClosed(
+  handler: (event: TerminalClosedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TerminalClosedEvent>("terminal://closed", (event) => {
+    handler(event.payload);
+  });
 }
 
 export function listTransfers(): Promise<TransferRecord[]> {
@@ -98,8 +260,8 @@ export function saveProfile(input: SaveProfileInput): Promise<ConnectionProfile>
 export function connectProfile(
   profileId: string,
   secretOverride: string | null,
-): Promise<SessionInfo> {
-  return invoke<SessionInfo>("connect_profile", { profileId, secretOverride });
+): Promise<ConnectOutcome> {
+  return invoke<ConnectOutcome>("connect_profile", { profileId, secretOverride });
 }
 
 export function deleteProfile(id: string): Promise<void> {
@@ -126,20 +288,48 @@ export function deleteLocalEntries(targets: DeleteTarget[]): Promise<void> {
   return invoke<void>("delete_local_entries", { targets });
 }
 
-export function createRemoteDir(path: string): Promise<void> {
-  return invoke<void>("create_remote_dir", { path });
+export function createRemoteDir(
+  path: string,
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("create_remote_dir", {
+    path,
+    sessionId: sessionId ?? null,
+  });
 }
 
-export function renameRemoteEntry(from: string, to: string): Promise<void> {
-  return invoke<void>("rename_remote_entry", { from, to });
+export function renameRemoteEntry(
+  from: string,
+  to: string,
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("rename_remote_entry", {
+    from,
+    to,
+    sessionId: sessionId ?? null,
+  });
 }
 
-export function deleteRemoteEntry(path: string, isDir: boolean): Promise<void> {
-  return invoke<void>("delete_remote_entry", { path, isDir });
+export function deleteRemoteEntry(
+  path: string,
+  isDir: boolean,
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("delete_remote_entry", {
+    path,
+    isDir,
+    sessionId: sessionId ?? null,
+  });
 }
 
-export function deleteRemoteEntries(targets: DeleteTarget[]): Promise<void> {
-  return invoke<void>("delete_remote_entries", { targets });
+export function deleteRemoteEntries(
+  targets: DeleteTarget[],
+  sessionId?: string | null,
+): Promise<void> {
+  return invoke<void>("delete_remote_entries", {
+    targets,
+    sessionId: sessionId ?? null,
+  });
 }
 
 export function clearCompletedTransfers(): Promise<TransferRecord[]> {
@@ -163,12 +353,24 @@ export async function pickEditorExecutable(): Promise<string | null> {
   return typeof result === "string" ? result : null;
 }
 
-export function openRemoteFileForEdit(remotePath: string): Promise<RemoteEditSession> {
-  return invoke<RemoteEditSession>("open_remote_file_for_edit", { remotePath });
+export function openRemoteFileForEdit(
+  remotePath: string,
+  sessionId?: string | null,
+): Promise<RemoteEditSession> {
+  return invoke<RemoteEditSession>("open_remote_file_for_edit", {
+    remotePath,
+    sessionId: sessionId ?? null,
+  });
 }
 
-export function saveRemoteEdit(editId: string): Promise<number> {
-  return invoke<number>("save_remote_edit", { editId });
+export function saveRemoteEdit(
+  editId: string,
+  sessionId?: string | null,
+): Promise<number> {
+  return invoke<number>("save_remote_edit", {
+    editId,
+    sessionId: sessionId ?? null,
+  });
 }
 
 export function closeRemoteEdit(editId: string): Promise<void> {

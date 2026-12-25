@@ -2,7 +2,46 @@ export type Protocol = "sftp" | "scp";
 
 export type ThemePreference = "system" | "light" | "dark";
 
-export type SavedAuthType = "password" | "privateKey";
+export type SavedAuthType = "password" | "privateKey" | "agent";
+
+export type ConflictPolicy =
+  | "ask"
+  | "overwrite"
+  | "skip"
+  | "overwriteNewerOrDifferent"
+  | "resume";
+
+export type HostKeyStatus = "unknown" | "changed";
+
+export interface HostKeyPromptInfo {
+  host: string;
+  port: number;
+  algorithm: string;
+  fingerprint: string;
+  keyBase64: string;
+  status: HostKeyStatus;
+  knownHostsLine: string;
+  changedLine?: number | null;
+}
+
+export interface ImportedSshHost {
+  alias: string;
+  host: string;
+  port: number;
+  username: string | null;
+  keyPath: string | null;
+  proxyJump: string | null;
+}
+
+export type PreviewKind = "text" | "image" | "binary";
+
+export interface FilePreview {
+  kind: PreviewKind;
+  mimeType: string;
+  content: string;
+  totalSize: number;
+  truncated: boolean;
+}
 
 export type SecretUpdate =
   | { action: "keep" }
@@ -19,6 +58,7 @@ export interface ConnectionProfile {
   protocol: Protocol;
   authType: SavedAuthType;
   keyPath: string | null;
+  proxyJump?: string | null;
   defaultRemotePath: string | null;
   defaultLocalPath: string | null;
   strictHostKeyChecking: boolean;
@@ -36,6 +76,7 @@ export interface SaveProfileInput {
   protocol: Protocol;
   authType: SavedAuthType;
   keyPath: string | null;
+  proxyJump?: string | null;
   defaultRemotePath: string | null;
   defaultLocalPath: string | null;
   strictHostKeyChecking: boolean;
@@ -50,13 +91,15 @@ export interface QuickConnectDraft {
   username: string;
   authType: SavedAuthType;
   keyPath: string;
+  proxyJump?: string;
   initialSecret?: string;
   strictHostKeyChecking?: boolean;
 }
 
 export type AuthMethod =
   | { type: "password"; password: string }
-  | { type: "privateKey"; keyPath: string; passphrase?: string | null };
+  | { type: "privateKey"; keyPath: string; passphrase?: string | null }
+  | { type: "agent" };
 
 export interface ConnectionConfig {
   host: string;
@@ -64,6 +107,7 @@ export interface ConnectionConfig {
   username: string;
   protocol: Protocol;
   auth: AuthMethod;
+  proxyJump?: string | null;
   strictHostKeyChecking: boolean;
 }
 
@@ -75,6 +119,10 @@ export interface SessionInfo {
   protocol: Protocol;
   initialRemotePath: string;
 }
+
+export type ConnectOutcome =
+  | { status: "connected"; session: SessionInfo }
+  | { status: "hostKeyPrompt"; prompt: HostKeyPromptInfo };
 
 export interface FileEntry {
   name: string;
@@ -93,7 +141,9 @@ export type TransferStatus =
   | "queued"
   | "inProgress"
   | "completed"
-  | "failed";
+  | "failed"
+  | "cancelled"
+  | "skipped";
 
 export interface TransferRequest {
   id?: string;
@@ -101,6 +151,9 @@ export interface TransferRequest {
   localPath: string;
   remotePath: string;
   isDir?: boolean;
+  sessionId?: string | null;
+  conflictPolicy?: ConflictPolicy | null;
+  offset?: number | null;
 }
 
 export interface TransferRecord {
@@ -110,8 +163,12 @@ export interface TransferRecord {
   localPath: string;
   remotePath: string;
   isDir: boolean;
+  sessionId: string | null;
   totalBytes: number;
   transferredBytes: number;
+  speedBytesPerSec: number;
+  etaSecs: number | null;
+  canResume: boolean;
   filesTotal: number | null;
   filesCompleted: number | null;
   currentFile: string | null;
@@ -121,9 +178,13 @@ export interface TransferRecord {
 
 export interface TransferProgressEvent {
   id: string;
+  sessionId: string | null;
   isDir: boolean;
   transferredBytes: number;
   totalBytes: number;
+  speedBytesPerSec: number;
+  etaSecs: number | null;
+  canResume: boolean;
   filesTotal: number | null;
   filesCompleted: number | null;
   currentFile: string | null;
@@ -134,6 +195,16 @@ export interface TransferProgressEvent {
 export interface AppSettings {
   defaultEditor: string | null;
   maxConcurrentTransfers: number;
+  defaultConflictPolicy: ConflictPolicy;
+}
+
+export interface TerminalDataEvent {
+  terminalId: string;
+  data: string;
+}
+
+export interface TerminalClosedEvent {
+  terminalId: string;
 }
 
 export interface RemoteEditSession {
