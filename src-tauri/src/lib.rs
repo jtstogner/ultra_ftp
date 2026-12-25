@@ -7,6 +7,7 @@ mod remote_edit;
 mod settings;
 mod ssh;
 mod state;
+mod transfer_control;
 mod transfer_limiter;
 mod vault;
 
@@ -25,6 +26,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(AppState::default())
         .setup(|app| {
             if let Ok(config_dir) = app.path().app_config_dir() {
@@ -42,10 +45,15 @@ pub fn run() {
             commands::get_ssh_dir,
             commands::list_local_dir,
             commands::inspect_local_paths,
+            commands::stat_local_entry,
+            commands::stat_remote_entry,
             commands::connect,
             commands::disconnect,
+            commands::set_active_session,
             commands::list_remote_dir,
             commands::transfer_file,
+            commands::cancel_transfer,
+            commands::retry_transfer,
             commands::list_transfers,
             commands::set_window_theme,
             commands::get_settings,
@@ -55,6 +63,17 @@ pub fn run() {
             commands::connect_profile,
             commands::delete_profile,
             commands::touch_profile_last_connected,
+            commands::import_ssh_config,
+            commands::trust_host_key,
+            commands::chmod_remote_entry,
+            commands::preview_local_file,
+            commands::preview_remote_file,
+            commands::compress_remote_entries,
+            commands::extract_remote_archive,
+            commands::open_terminal,
+            commands::write_terminal,
+            commands::resize_terminal,
+            commands::close_terminal,
             commands::create_local_dir,
             commands::rename_local_entry,
             commands::delete_local_entry,

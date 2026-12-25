@@ -45,12 +45,14 @@ impl TransferRegistry {
     }
 
     /// Returns the cancellation token for `id`, if registered.
+    #[cfg(test)]
     pub fn token(&self, id: &str) -> Option<Arc<AtomicBool>> {
         let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id).cloned()
     }
 
     /// Returns `true` if `id` is currently registered and marked cancelled.
+    #[cfg(test)]
     pub fn is_cancelled(&self, id: &str) -> bool {
         let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id)
@@ -102,12 +104,12 @@ pub fn decide_conflict_action(
         ConflictPolicy::Resume => {
             if !supports_resume {
                 ConflictAction::Overwrite
+            } else if dst_size == src_size {
+                ConflictAction::Skip
             } else if dst_size == 0 {
                 ConflictAction::Overwrite
             } else if dst_size < src_size {
                 ConflictAction::Resume
-            } else if dst_size == src_size {
-                ConflictAction::Skip
             } else {
                 // Destination is larger than source; cannot safely resume forward.
                 ConflictAction::Overwrite
@@ -150,6 +152,7 @@ impl SpeedTracker {
     }
 
     /// Clears all recorded samples.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.samples.clear();
     }
@@ -391,10 +394,10 @@ mod tests {
         assert!((bps - 100.0).abs() < 1e-6);
         assert_eq!(eta, Some(9));
 
-        // 200 B/s average over 2 seconds -> 800 B remaining -> 4s ETA.
+        // 200 B/s average over 2 seconds -> 600 B remaining -> 3s ETA.
         let (bps, eta) = tracker.update_at(t0 + Duration::from_secs(2), 400, 1_000);
         assert!((bps - 200.0).abs() < 1e-6);
-        assert_eq!(eta, Some(4));
+        assert_eq!(eta, Some(3));
 
         // At t=5s, sample at t=0s and t=1s should have rolled out of the 3s window;
         // anchor is t=2s (400B) -> t=5s (1000B) = 200 B/s, completed -> ETA 0.

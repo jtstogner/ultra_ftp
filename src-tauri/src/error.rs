@@ -22,6 +22,8 @@ pub enum AppError {
     AuthFailed(String),
     #[error("Not connected to a remote host")]
     NotConnected,
+    #[error("Transfer cancelled")]
+    Cancelled,
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 }

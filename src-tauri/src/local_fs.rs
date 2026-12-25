@@ -139,6 +139,15 @@ async fn entry_from_path(entry_path: &Path) -> Option<FileEntry> {
     })
 }
 
+pub async fn stat_entry(path: &str) -> Result<Option<FileEntry>, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let target = PathBuf::from(trimmed);
+    Ok(entry_from_path(&target).await)
+}
+
 pub async fn inspect_paths(paths: &[String]) -> Result<Vec<FileEntry>, AppError> {
     let mut entries = Vec::with_capacity(paths.len());
     for raw in paths {

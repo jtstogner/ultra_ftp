@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ssh::host_keys::HostKeyPromptInfo;
+use crate::transfer_control::ConflictPolicy;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Protocol {
@@ -18,6 +21,7 @@ pub enum AuthMethod {
         key_path: String,
         passphrase: Option<String>,
     },
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +32,8 @@ pub struct ConnectionConfig {
     pub username: String,
     pub protocol: Protocol,
     pub auth: AuthMethod,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
     #[serde(default)]
     pub strict_host_key_checking: bool,
 }
@@ -41,6 +47,17 @@ pub struct SessionInfo {
     pub username: String,
     pub protocol: Protocol,
     pub initial_remote_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ConnectOutcome {
+    Connected {
+        session: SessionInfo,
+    },
+    HostKeyPrompt {
+        prompt: HostKeyPromptInfo,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +87,8 @@ pub enum TransferStatus {
     InProgress,
     Completed,
     Failed,
+    Cancelled,
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,17 +96,25 @@ pub enum TransferStatus {
 pub struct TransferRequest {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub direction: TransferDirection,
     pub local_path: String,
     pub remote_path: String,
     #[serde(default)]
     pub is_dir: bool,
+    #[serde(default)]
+    pub conflict_policy: Option<ConflictPolicy>,
+    #[serde(default)]
+    pub offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferRecord {
     pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub direction: TransferDirection,
     pub protocol: Protocol,
     pub local_path: String,
@@ -99,6 +126,12 @@ pub struct TransferRecord {
     pub files_total: Option<u32>,
     pub files_completed: Option<u32>,
     pub current_file: Option<String>,
+    #[serde(default)]
+    pub speed_bytes_per_sec: f64,
+    #[serde(default)]
+    pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub can_resume: bool,
     pub status: TransferStatus,
     pub error: Option<String>,
 }
@@ -116,6 +149,7 @@ pub enum ThemePreference {
 pub enum SavedAuthType {
     Password,
     PrivateKey,
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +172,8 @@ pub struct ConnectionProfile {
     pub protocol: Protocol,
     pub auth_type: SavedAuthType,
     pub key_path: Option<String>,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
     pub default_remote_path: Option<String>,
     pub default_local_path: Option<String>,
     #[serde(default)]
@@ -159,6 +195,8 @@ pub struct SaveProfileInput {
     pub protocol: Protocol,
     pub auth_type: SavedAuthType,
     pub key_path: Option<String>,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
     pub default_remote_path: Option<String>,
     pub default_local_path: Option<String>,
     #[serde(default)]
@@ -172,12 +210,20 @@ pub struct SaveProfileInput {
 pub struct TransferProgressEvent {
     pub id: String,
     #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
     pub is_dir: bool,
     pub transferred_bytes: u64,
     pub total_bytes: u64,
     pub files_total: Option<u32>,
     pub files_completed: Option<u32>,
     pub current_file: Option<String>,
+    #[serde(default)]
+    pub speed_bytes_per_sec: f64,
+    #[serde(default)]
+    pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub can_resume: bool,
     pub status: TransferStatus,
     pub error: Option<String>,
 }
@@ -192,6 +238,8 @@ pub struct AppSettings {
     pub default_editor: Option<String>,
     #[serde(default = "default_max_concurrent_transfers")]
     pub max_concurrent_transfers: u32,
+    #[serde(default)]
+    pub default_conflict_policy: ConflictPolicy,
 }
 
 impl Default for AppSettings {
@@ -199,6 +247,7 @@ impl Default for AppSettings {
         Self {
             default_editor: None,
             max_concurrent_transfers: default_max_concurrent_transfers(),
+            default_conflict_policy: ConflictPolicy::Ask,
         }
     }
 }

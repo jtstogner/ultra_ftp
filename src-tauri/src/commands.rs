@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::error::AppError;
 use crate::local_fs;
 use crate::models::{
-    AppSettings, AuthMethod, ConnectionConfig, ConnectionProfile, DeletePhase,
+    AppSettings, AuthMethod, ConnectOutcome, ConnectionConfig, ConnectionProfile, DeletePhase,
     DeleteProgressEvent, DeleteTarget, FileEntry, Protocol, RemoteEditSession, SaveProfileInput,
     SavedAuthType, SessionInfo, ThemePreference, TransferDirection, TransferProgressEvent,
     TransferRecord, TransferRequest, TransferStatus,
@@ -21,10 +21,42 @@ use crate::models::{
 use crate::profiles;
 use crate::remote_edit::{self, ActiveRemoteEdit};
 use crate::settings;
-use crate::ssh::{self, scp, sftp, ActiveConnection};
+use crate::ssh::config_import::ImportedSshHost;
+use crate::ssh::tools::FilePreview;
+use crate::ssh::{self, config_import, host_keys, scp, sftp, sftp_resume, tools, ActiveConnection, ConnectSshResult};
 use crate::state::AppState;
+use crate::transfer_control::{
+    decide_conflict_action, ConflictAction, ConflictPolicy, SpeedTracker, TransferRegistry,
+    DEFAULT_SPEED_WINDOW,
+};
 use crate::transfer_limiter::ConcurrencyLimiter;
 use crate::vault;
+
+struct TransferRegistryGuard<'a> {
+    registry: &'a TransferRegistry,
+    id: String,
+}
+
+impl Drop for TransferRegistryGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.remove(&self.id);
+    }
+}
+
+fn is_cancelled_error(err: &AppError, cancel_token: &AtomicBool) -> bool {
+    cancel_token.load(Ordering::Acquire)
+        || matches!(err, AppError::Cancelled)
+        || err.to_string().to_lowercase().contains("cancelled")
+}
+
+fn can_resume_transfer(
+    protocol: Protocol,
+    is_dir: bool,
+    transferred: u64,
+    total: u64,
+) -> bool {
+    protocol == Protocol::Sftp && !is_dir && transferred > 0 && (total == 0 || transferred < total)
+}
 
 const PROGRESS_BYTE_INTERVAL: u64 = 128 * 1024;
 const PROGRESS_TIME_INTERVAL: Duration = Duration::from_millis(50);
@@ -50,9 +82,14 @@ async fn create_remote_dirs_parallel(
     rel_dirs: &[String],
     app: &AppHandle,
     transfer_id: &str,
+    session_id: &str,
+    cancel_token: &Arc<AtomicBool>,
     total_bytes: u64,
     total_files: u32,
 ) -> Result<(), AppError> {
+    if cancel_token.load(Ordering::Acquire) {
+        return Err(AppError::Cancelled);
+    }
     if let Some(sftp_session) = &conn.sftp {
         sftp::ensure_dir(sftp_session, remote_root).await?;
     } else {
@@ -68,6 +105,9 @@ async fn create_remote_dirs_parallel(
     let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
 
     for (_depth, dirs_at_depth) in group_dirs_by_depth(rel_dirs) {
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(AppError::Cancelled);
+        }
         let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
         for rel_dir in dirs_at_depth {
             let target_dir = join_remote(remote_root, &rel_dir);
@@ -75,11 +115,16 @@ async fn create_remote_dirs_parallel(
             let limiter_clone = Arc::clone(limiter);
             let app_clone = app.clone();
             let id_clone = transfer_id.to_string();
+            let sid_clone = session_id.to_string();
+            let cancel_clone = Arc::clone(cancel_token);
             let created_clone = Arc::clone(&created_count);
             let last_emit_clone = Arc::clone(&last_emit);
 
             join_set.spawn(async move {
                 let _permit = limiter_clone.acquire().await;
+                if cancel_clone.load(Ordering::Acquire) {
+                    return Err(AppError::Cancelled);
+                }
                 if let Some(sftp_session) = &conn_clone.sftp {
                     sftp::create_dir_if_missing(sftp_session, &target_dir).await?;
                 } else {
@@ -102,6 +147,7 @@ async fn create_remote_dirs_parallel(
                         "transfer://progress",
                         TransferProgressEvent {
                             id: id_clone,
+                            session_id: Some(sid_clone),
                             is_dir: true,
                             transferred_bytes: 0,
                             total_bytes,
@@ -110,6 +156,9 @@ async fn create_remote_dirs_parallel(
                             current_file: Some(format!(
                                 "Creating directories ({done}/{total_dirs})…"
                             )),
+                            speed_bytes_per_sec: 0.0,
+                            eta_secs: None,
+                            can_resume: false,
                             status: TransferStatus::Preparing,
                             error: None,
                         },
@@ -148,9 +197,14 @@ async fn create_local_dirs_parallel(
     rel_dirs: &[String],
     app: &AppHandle,
     transfer_id: &str,
+    session_id: &str,
+    cancel_token: &Arc<AtomicBool>,
     total_bytes: u64,
     total_files: u32,
 ) -> Result<(), AppError> {
+    if cancel_token.load(Ordering::Acquire) {
+        return Err(AppError::Cancelled);
+    }
     tokio::fs::create_dir_all(local_root)
         .await
         .map_err(|e| AppError::io_path(local_root, e))?;
@@ -164,6 +218,9 @@ async fn create_local_dirs_parallel(
     let last_emit = Arc::new(std::sync::Mutex::new(Instant::now()));
 
     for (_depth, dirs_at_depth) in group_dirs_by_depth(rel_dirs) {
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(AppError::Cancelled);
+        }
         let mut resolved = Vec::with_capacity(dirs_at_depth.len());
         for rel_dir in dirs_at_depth {
             resolved.push(local_fs::resolve_safe_local_child(local_root, &rel_dir)?);
@@ -174,11 +231,16 @@ async fn create_local_dirs_parallel(
             let limiter_clone = Arc::clone(limiter);
             let app_clone = app.clone();
             let id_clone = transfer_id.to_string();
+            let sid_clone = session_id.to_string();
+            let cancel_clone = Arc::clone(cancel_token);
             let created_clone = Arc::clone(&created_count);
             let last_emit_clone = Arc::clone(&last_emit);
 
             join_set.spawn(async move {
                 let _permit = limiter_clone.acquire().await;
+                if cancel_clone.load(Ordering::Acquire) {
+                    return Err(AppError::Cancelled);
+                }
                 tokio::fs::create_dir_all(&target_dir)
                     .await
                     .map_err(|e| AppError::io_path(&target_dir, e))?;
@@ -199,6 +261,7 @@ async fn create_local_dirs_parallel(
                         "transfer://progress",
                         TransferProgressEvent {
                             id: id_clone,
+                            session_id: Some(sid_clone),
                             is_dir: true,
                             transferred_bytes: 0,
                             total_bytes,
@@ -207,6 +270,9 @@ async fn create_local_dirs_parallel(
                             current_file: Some(format!(
                                 "Creating local folders ({done}/{total_dirs})…"
                             )),
+                            speed_bytes_per_sec: 0.0,
+                            eta_secs: None,
+                            can_resume: false,
                             status: TransferStatus::Preparing,
                             error: None,
                         },
@@ -319,40 +385,62 @@ pub async fn inspect_local_paths(paths: Vec<String>) -> Result<Vec<FileEntry>, A
 }
 
 #[tauri::command]
-pub async fn connect(
-    config: ConnectionConfig,
-    state: State<'_, AppState>,
-) -> Result<SessionInfo, AppError> {
-    let (conn, initial_remote_path) = ssh::connect_ssh(&config).await?;
-    let info = SessionInfo {
-        session_id: conn.session_id.clone(),
-        host: conn.host.clone(),
-        port: conn.port,
-        username: conn.username.clone(),
-        protocol: conn.protocol,
-        initial_remote_path,
-    };
-
-    let previous = {
-        let mut guard = state.connection.lock().await;
-        guard.replace(Arc::new(conn))
-    };
-
-    if let Some(prev) = previous {
-        prev.disconnect_all("Replaced by new session").await;
-    }
-
-    Ok(info)
+pub async fn stat_local_entry(path: String) -> Result<Option<FileEntry>, AppError> {
+    local_fs::stat_entry(&path).await
 }
 
 #[tauri::command]
-pub async fn disconnect(state: State<'_, AppState>) -> Result<(), AppError> {
-    let previous = {
-        let mut guard = state.connection.lock().await;
-        guard.take()
-    };
+pub async fn stat_remote_entry(
+    path: String,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<FileEntry>, AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    if let Some(sftp_session) = &conn.sftp {
+        sftp::stat_entry(sftp_session, &path).await
+    } else {
+        scp::exec_stat_entry(&conn, &path).await
+    }
+}
 
-    if let Some(conn) = previous {
+#[tauri::command]
+pub async fn connect(
+    config: ConnectionConfig,
+    state: State<'_, AppState>,
+) -> Result<ConnectOutcome, AppError> {
+    match ssh::connect_ssh(&config).await? {
+        ConnectSshResult::HostKeyPrompt(prompt) => Ok(ConnectOutcome::HostKeyPrompt { prompt }),
+        ConnectSshResult::Connected(conn, initial_remote_path) => {
+            let info = SessionInfo {
+                session_id: conn.session_id.clone(),
+                host: conn.host.clone(),
+                port: conn.port,
+                username: conn.username.clone(),
+                protocol: conn.protocol,
+                initial_remote_path,
+            };
+            state.insert_session(Arc::new(conn)).await;
+            Ok(ConnectOutcome::Connected { session: info })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn set_active_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.set_active_session(&session_id).await
+}
+
+#[tauri::command]
+pub async fn disconnect(
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    if let Some(conn) = state.remove_session(session_id.as_deref()).await {
+        state.terminals.close_all_for_session(&conn.session_id).await;
+
         let edits_to_clean: Vec<ActiveRemoteEdit> = {
             let mut edits = state.remote_edits.lock().await;
             let keys: Vec<String> = edits
@@ -375,12 +463,10 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<(), AppError> {
 #[tauri::command]
 pub async fn list_remote_dir(
     path: String,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FileEntry>, AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
 
     if let Some(sftp_session) = &conn.sftp {
         sftp::list_dir(sftp_session, &path).await
@@ -395,10 +481,12 @@ pub async fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferRe
     Ok(guard.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_preparing_stage(
     state_transfers: &Mutex<Vec<TransferRecord>>,
     app_ref: &AppHandle,
     id: &str,
+    session_id: &str,
     total_bytes: u64,
     files_total: Option<u32>,
     stage: String,
@@ -416,22 +504,28 @@ async fn emit_preparing_stage(
         "transfer://progress",
         TransferProgressEvent {
             id: id.to_string(),
+            session_id: Some(session_id.to_string()),
             is_dir: true,
             transferred_bytes: 0,
             total_bytes,
             files_total,
             files_completed: Some(0),
             current_file: Some(stage),
+            speed_bytes_per_sec: 0.0,
+            eta_secs: None,
+            can_resume: false,
             status: TransferStatus::Preparing,
             error: None,
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mark_transfer_in_progress(
     state_transfers: &Mutex<Vec<TransferRecord>>,
     app_ref: &AppHandle,
     id: &str,
+    session_id: &str,
     is_dir: bool,
     total_bytes: u64,
     files_total: Option<u32>,
@@ -449,16 +543,59 @@ async fn mark_transfer_in_progress(
         "transfer://progress",
         TransferProgressEvent {
             id: id.to_string(),
+            session_id: Some(session_id.to_string()),
             is_dir,
             transferred_bytes: 0,
             total_bytes,
             files_total,
             files_completed: if is_dir { Some(0) } else { None },
             current_file: None,
+            speed_bytes_per_sec: 0.0,
+            eta_secs: None,
+            can_resume: false,
             status: TransferStatus::InProgress,
             error: None,
         },
     );
+}
+
+#[tauri::command]
+pub fn cancel_transfer(transfer_id: String, state: State<'_, AppState>) -> bool {
+    state.transfer_registry.cancel(&transfer_id)
+}
+
+#[tauri::command]
+pub async fn retry_transfer(
+    transfer_id: String,
+    offset: Option<u64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TransferRecord, AppError> {
+    let previous = {
+        let transfers = state.transfers.lock().await;
+        transfers
+            .iter()
+            .find(|r| r.id == transfer_id)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidInput(format!("Transfer '{transfer_id}' not found")))?
+    };
+
+    let request = TransferRequest {
+        id: None,
+        session_id: previous.session_id,
+        direction: previous.direction,
+        local_path: previous.local_path,
+        remote_path: previous.remote_path,
+        is_dir: previous.is_dir,
+        conflict_policy: if offset.is_some() {
+            Some(ConflictPolicy::Resume)
+        } else {
+            Some(ConflictPolicy::Overwrite)
+        },
+        offset,
+    };
+
+    execute_transfer(request, app, state).await
 }
 
 #[tauri::command]
@@ -467,15 +604,27 @@ pub async fn transfer_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TransferRecord, AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    execute_transfer(request, app, state).await
+}
+
+async fn execute_transfer(
+    request: TransferRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TransferRecord, AppError> {
+    let conn = state.resolve_connection(request.session_id.as_deref()).await?;
+    let session_id = conn.session_id.clone();
 
     let transfer_id = request
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let cancel_token = state.transfer_registry.register(transfer_id.clone());
+    let _registry_guard = TransferRegistryGuard {
+        registry: &state.transfer_registry,
+        id: transfer_id.clone(),
+    };
+
     let initial_status = if request.is_dir {
         TransferStatus::Preparing
     } else {
@@ -488,6 +637,7 @@ pub async fn transfer_file(
     };
     let initial_record = TransferRecord {
         id: transfer_id.clone(),
+        session_id: Some(session_id.clone()),
         direction: request.direction,
         protocol: conn.protocol,
         local_path: request.local_path.clone(),
@@ -498,6 +648,9 @@ pub async fn transfer_file(
         files_total: if request.is_dir { Some(0) } else { None },
         files_completed: if request.is_dir { Some(0) } else { None },
         current_file: initial_stage.clone(),
+        speed_bytes_per_sec: 0.0,
+        eta_secs: None,
+        can_resume: false,
         status: initial_status,
         error: None,
     };
@@ -511,12 +664,16 @@ pub async fn transfer_file(
         "transfer://progress",
         TransferProgressEvent {
             id: transfer_id.clone(),
+            session_id: Some(session_id.clone()),
             is_dir: request.is_dir,
             transferred_bytes: 0,
             total_bytes: 0,
             files_total: if request.is_dir { Some(0) } else { None },
             files_completed: if request.is_dir { Some(0) } else { None },
             current_file: initial_stage,
+            speed_bytes_per_sec: 0.0,
+            eta_secs: None,
+            can_resume: false,
             status: initial_status,
             error: None,
         },
@@ -528,15 +685,18 @@ pub async fn transfer_file(
     let mut last_files_total: Option<u32> = if request.is_dir { Some(0) } else { None };
     let mut last_files_completed: Option<u32> = if request.is_dir { Some(0) } else { None };
     let last_current_file: Option<String> = None;
+    let mut skipped = false;
 
     let emit_progress = |app_ref: &AppHandle,
                          id: &str,
+                         sid: &str,
                          is_dir: bool,
                          transferred: u64,
                          total: u64,
                          files_total: Option<u32>,
                          files_completed: Option<u32>,
                          current_file: Option<String>,
+                         speed_tracker: &mut SpeedTracker,
                          force: bool,
                          last_time: &mut Instant,
                          last_bytes: &mut u64| {
@@ -548,18 +708,23 @@ pub async fn transfer_file(
             || now.duration_since(*last_time) >= PROGRESS_TIME_INTERVAL;
 
         if should_emit {
+            let (speed_bytes_per_sec, eta_secs) = speed_tracker.update(transferred, total);
             *last_time = now;
             *last_bytes = transferred;
             let _ = app_ref.emit(
                 "transfer://progress",
                 TransferProgressEvent {
                     id: id.to_string(),
+                    session_id: Some(sid.to_string()),
                     is_dir,
                     transferred_bytes: transferred,
                     total_bytes: total,
                     files_total,
                     files_completed,
                     current_file,
+                    speed_bytes_per_sec,
+                    eta_secs,
+                    can_resume: false,
                     status: TransferStatus::InProgress,
                     error: None,
                 },
@@ -569,71 +734,171 @@ pub async fn transfer_file(
 
     let result: Result<u64, AppError> = if !request.is_dir {
         let _permit = state.transfer_limiter.acquire().await;
-        mark_transfer_in_progress(&state.transfers, &app, &transfer_id, false, 0, None).await;
+        if cancel_token.load(Ordering::Acquire) {
+            Err(AppError::Cancelled)
+        } else {
+            let mut effective_offset = request.offset.unwrap_or(0);
 
-        let id_ref = &transfer_id;
-        let app_ref = &app;
-        let mut on_progress = |transferred: u64, total: u64| {
-            last_total = total;
-            emit_progress(
-                app_ref,
-                id_ref,
-                false,
-                transferred,
-                total,
-                None,
-                None,
-                None,
-                false,
-                &mut last_emit_time,
-                &mut last_emit_bytes,
-            );
-        };
+            if request.offset.is_none() {
+                if let Some(policy) = request.conflict_policy {
+                    if !matches!(policy, ConflictPolicy::Ask | ConflictPolicy::Overwrite) {
+                        let (src_stat, dst_stat) = match request.direction {
+                            TransferDirection::Upload => {
+                                let src = local_fs::stat_entry(&request.local_path)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let dst = if let Some(sftp_session) = &conn.sftp {
+                                    sftp::stat_entry(sftp_session, &request.remote_path)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    scp::exec_stat_entry(&conn, &request.remote_path)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                };
+                                (src, dst)
+                            }
+                            TransferDirection::Download => {
+                                let src = if let Some(sftp_session) = &conn.sftp {
+                                    sftp::stat_entry(sftp_session, &request.remote_path)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    scp::exec_stat_entry(&conn, &request.remote_path)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                };
+                                let dst = local_fs::stat_entry(&request.local_path)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                (src, dst)
+                            }
+                        };
 
-        match (conn.protocol, request.direction) {
-            (Protocol::Sftp, TransferDirection::Upload) => {
-                let sftp_session = conn
-                    .sftp
-                    .as_ref()
-                    .ok_or_else(|| AppError::Sftp("SFTP subsystem is not initialized".into()))?;
-                sftp::upload_file(
-                    sftp_session,
-                    &request.local_path,
-                    &request.remote_path,
-                    &mut on_progress,
-                )
-                .await
+                        if let (Some(src), Some(dst)) = (src_stat, dst_stat) {
+                            if !src.is_dir && !dst.is_dir {
+                                let action = decide_conflict_action(
+                                    policy,
+                                    src.size,
+                                    src.modified_ms,
+                                    dst.size,
+                                    dst.modified_ms,
+                                    conn.protocol == Protocol::Sftp,
+                                );
+                                match action {
+                                    ConflictAction::Skip => {
+                                        skipped = true;
+                                        last_total = src.size;
+                                    }
+                                    ConflictAction::Resume => {
+                                        if dst.size < src.size {
+                                            effective_offset = dst.size;
+                                        } else if dst.size == src.size {
+                                            skipped = true;
+                                            last_total = src.size;
+                                        }
+                                    }
+                                    ConflictAction::Overwrite | ConflictAction::Ask => {}
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            (Protocol::Sftp, TransferDirection::Download) => {
-                let sftp_session = conn
-                    .sftp
-                    .as_ref()
-                    .ok_or_else(|| AppError::Sftp("SFTP subsystem is not initialized".into()))?;
-                sftp::download_file(
-                    sftp_session,
-                    &request.remote_path,
-                    &request.local_path,
-                    &mut on_progress,
+
+            if skipped {
+                Ok(0)
+            } else {
+                mark_transfer_in_progress(
+                    &state.transfers,
+                    &app,
+                    &transfer_id,
+                    &session_id,
+                    false,
+                    0,
+                    None,
                 )
-                .await
-            }
-            (Protocol::Scp, TransferDirection::Upload) => {
-                scp::upload_file(
-                    &conn,
-                    &request.local_path,
-                    &request.remote_path,
-                    &mut on_progress,
-                )
-                .await
-            }
-            (Protocol::Scp, TransferDirection::Download) => {
-                scp::download_file(
-                    &conn,
-                    &request.remote_path,
-                    &request.local_path,
-                    &mut on_progress,
-                )
-                .await
+                .await;
+
+                let mut speed_tracker = SpeedTracker::new(DEFAULT_SPEED_WINDOW);
+                let id_ref = &transfer_id;
+                let sid_ref = &session_id;
+                let app_ref = &app;
+                let mut on_progress = |transferred: u64, total: u64| {
+                    last_total = total;
+                    emit_progress(
+                        app_ref,
+                        id_ref,
+                        sid_ref,
+                        false,
+                        transferred,
+                        total,
+                        None,
+                        None,
+                        None,
+                        &mut speed_tracker,
+                        false,
+                        &mut last_emit_time,
+                        &mut last_emit_bytes,
+                    );
+                };
+
+                match (conn.protocol, request.direction) {
+                    (Protocol::Sftp, TransferDirection::Upload) => {
+                        let sftp_session = conn.sftp.as_ref().ok_or_else(|| {
+                            AppError::Sftp("SFTP subsystem is not initialized".into())
+                        })?;
+                        sftp_resume::upload_file_with_options(
+                            sftp_session,
+                            &request.local_path,
+                            &request.remote_path,
+                            effective_offset,
+                            Some(cancel_token.as_ref()),
+                            &mut on_progress,
+                        )
+                        .await
+                    }
+                    (Protocol::Sftp, TransferDirection::Download) => {
+                        let sftp_session = conn.sftp.as_ref().ok_or_else(|| {
+                            AppError::Sftp("SFTP subsystem is not initialized".into())
+                        })?;
+                        sftp_resume::download_file_with_options(
+                            sftp_session,
+                            &request.remote_path,
+                            &request.local_path,
+                            effective_offset,
+                            Some(cancel_token.as_ref()),
+                            &mut on_progress,
+                        )
+                        .await
+                    }
+                    (Protocol::Scp, TransferDirection::Upload) => {
+                        scp::upload_file_cancellable(
+                            &conn,
+                            &request.local_path,
+                            &request.remote_path,
+                            Some(cancel_token.as_ref()),
+                            &mut on_progress,
+                        )
+                        .await
+                    }
+                    (Protocol::Scp, TransferDirection::Download) => {
+                        scp::download_file_cancellable(
+                            &conn,
+                            &request.remote_path,
+                            &request.local_path,
+                            Some(cancel_token.as_ref()),
+                            &mut on_progress,
+                        )
+                        .await
+                    }
+                }
             }
         }
     } else {
@@ -646,397 +911,186 @@ pub async fn transfer_file(
                     &state.transfers,
                     &app,
                     &transfer_id,
+                    &session_id,
                     0,
                     Some(0),
                     "Scanning folder…".to_string(),
                 )
                 .await;
-                let local_root = Path::new(&request.local_path);
-                let tree_res = local_fs::collect_local_tree(local_root).await;
-                match tree_res {
-                    Err(e) => Err(e),
-                    Ok((rel_dirs, rel_files, total_bytes)) => {
-                        let total_files = rel_files.len() as u32;
-                        let total_dirs = rel_dirs.len();
-                        last_total = total_bytes;
-                        last_files_total = Some(total_files);
-                        last_files_completed = Some(0);
+                if cancel_token.load(Ordering::Acquire) {
+                    Err(AppError::Cancelled)
+                } else {
+                    let local_root = Path::new(&request.local_path);
+                    let tree_res = local_fs::collect_local_tree(local_root).await;
+                    match tree_res {
+                        Err(e) => Err(e),
+                        Ok((rel_dirs, rel_files, total_bytes)) => {
+                            let total_files = rel_files.len() as u32;
+                            let total_dirs = rel_dirs.len();
+                            last_total = total_bytes;
+                            last_files_total = Some(total_files);
+                            last_files_completed = Some(0);
 
-                        emit_preparing_stage(
-                            &state.transfers,
-                            &app,
-                            &transfer_id,
-                            total_bytes,
-                            Some(total_files),
-                            if total_dirs > 0 {
-                                format!("Creating directories (0/{total_dirs})…")
-                            } else {
-                                "Preparing upload…".to_string()
-                            },
-                        )
-                        .await;
-
-                        let dir_res = create_remote_dirs_parallel(
-                            &conn,
-                            &limiter,
-                            &request.remote_path,
-                            &rel_dirs,
-                            &app,
-                            &transfer_id,
-                            total_bytes,
-                            total_files,
-                        )
-                        .await;
-
-                        if let Err(e) = dir_res {
-                            Err(e)
-                        } else {
-                            mark_transfer_in_progress(
+                            emit_preparing_stage(
                                 &state.transfers,
                                 &app,
                                 &transfer_id,
-                                true,
+                                &session_id,
                                 total_bytes,
                                 Some(total_files),
+                                if total_dirs > 0 {
+                                    format!("Creating directories (0/{total_dirs})…")
+                                } else {
+                                    "Preparing upload…".to_string()
+                                },
                             )
                             .await;
-                            let transferred_total = Arc::new(AtomicU64::new(0));
-                            let files_completed = Arc::new(AtomicU32::new(0));
-                            let last_emit =
-                                Arc::new(std::sync::Mutex::new((Instant::now(), 0u64)));
-                            let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
 
-                            emit_progress(
+                            let dir_res = create_remote_dirs_parallel(
+                                &conn,
+                                &limiter,
+                                &request.remote_path,
+                                &rel_dirs,
                                 &app,
                                 &transfer_id,
-                                true,
-                                0,
+                                &session_id,
+                                &cancel_token,
                                 total_bytes,
-                                Some(total_files),
-                                Some(0),
-                                None,
-                                true,
-                                &mut last_emit_time,
-                                &mut last_emit_bytes,
-                            );
+                                total_files,
+                            )
+                            .await;
 
-                            for (abs_local, rel_path, _size) in rel_files {
-                                let target_remote = join_remote(&request.remote_path, &rel_path);
-                                let conn_clone = Arc::clone(&conn);
-                                let limiter_clone = Arc::clone(&limiter);
-                                let app_clone = app.clone();
-                                let id_clone = transfer_id.clone();
-                                let transferred_clone = Arc::clone(&transferred_total);
-                                let completed_clone = Arc::clone(&files_completed);
-                                let last_emit_clone = Arc::clone(&last_emit);
+                            if let Err(e) = dir_res {
+                                Err(e)
+                            } else {
+                                mark_transfer_in_progress(
+                                    &state.transfers,
+                                    &app,
+                                    &transfer_id,
+                                    &session_id,
+                                    true,
+                                    total_bytes,
+                                    Some(total_files),
+                                )
+                                .await;
+                                let transferred_total = Arc::new(AtomicU64::new(0));
+                                let files_completed = Arc::new(AtomicU32::new(0));
+                                let speed_tracker_arc =
+                                    Arc::new(std::sync::Mutex::new(SpeedTracker::new(
+                                        DEFAULT_SPEED_WINDOW,
+                                    )));
+                                let last_emit =
+                                    Arc::new(std::sync::Mutex::new((Instant::now(), 0u64)));
+                                let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
 
-                                join_set.spawn(async move {
-                                    let _permit = limiter_clone.acquire().await;
-                                    let mut prev_reported: u64 = 0;
-
-                                    let mut on_file_progress = |file_done: u64, _file_total: u64| {
-                                        let delta = file_done.saturating_sub(prev_reported);
-                                        prev_reported = file_done;
-                                        let overall = transferred_clone
-                                            .fetch_add(delta, Ordering::Relaxed)
-                                            .saturating_add(delta);
-
-                                        let should_emit = {
-                                            let mut guard = last_emit_clone
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            let now = Instant::now();
-                                            if overall.saturating_sub(guard.1)
-                                                >= PROGRESS_BYTE_INTERVAL
-                                                || now.duration_since(guard.0)
-                                                    >= PROGRESS_TIME_INTERVAL
-                                            {
-                                                guard.0 = now;
-                                                guard.1 = overall;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        };
-
-                                        if should_emit {
-                                            let done_files =
-                                                completed_clone.load(Ordering::Relaxed);
-                                            let _ = app_clone.emit(
-                                                "transfer://progress",
-                                                TransferProgressEvent {
-                                                    id: id_clone.clone(),
-                                                    is_dir: true,
-                                                    transferred_bytes: overall,
-                                                    total_bytes,
-                                                    files_total: Some(total_files),
-                                                    files_completed: Some(done_files),
-                                                    current_file: Some(rel_path.clone()),
-                                                    status: TransferStatus::InProgress,
-                                                    error: None,
-                                                },
-                                            );
-                                        }
-                                    };
-
-                                    let written = match conn_clone.protocol {
-                                        Protocol::Sftp => {
-                                            if let Some(sftp_session) = &conn_clone.sftp {
-                                                sftp::upload_file(
-                                                    sftp_session,
-                                                    &abs_local,
-                                                    &target_remote,
-                                                    &mut on_file_progress,
-                                                )
-                                                .await?
-                                            } else {
-                                                return Err(AppError::Sftp(
-                                                    "SFTP subsystem is not initialized".into(),
-                                                ));
-                                            }
-                                        }
-                                        Protocol::Scp => {
-                                            scp::upload_file(
-                                                &conn_clone,
-                                                &abs_local,
-                                                &target_remote,
-                                                &mut on_file_progress,
-                                            )
-                                            .await?
-                                        }
-                                    };
-
-                                    let rem = written.saturating_sub(prev_reported);
-                                    let overall = if rem > 0 {
-                                        transferred_clone
-                                            .fetch_add(rem, Ordering::Relaxed)
-                                            .saturating_add(rem)
-                                    } else {
-                                        transferred_clone.load(Ordering::Relaxed)
-                                    };
-                                    let done_files =
-                                        completed_clone.fetch_add(1, Ordering::Relaxed) + 1;
-
-                                    {
-                                        let mut guard = last_emit_clone
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard.0 = Instant::now();
-                                        guard.1 = overall;
-                                    }
-
-                                    let _ = app_clone.emit(
-                                        "transfer://progress",
-                                        TransferProgressEvent {
-                                            id: id_clone,
-                                            is_dir: true,
-                                            transferred_bytes: overall,
-                                            total_bytes,
-                                            files_total: Some(total_files),
-                                            files_completed: Some(done_files),
-                                            current_file: Some(rel_path),
-                                            status: TransferStatus::InProgress,
-                                            error: None,
-                                        },
+                                {
+                                    let mut tracker = speed_tracker_arc
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    emit_progress(
+                                        &app,
+                                        &transfer_id,
+                                        &session_id,
+                                        true,
+                                        0,
+                                        total_bytes,
+                                        Some(total_files),
+                                        Some(0),
+                                        None,
+                                        &mut tracker,
+                                        true,
+                                        &mut last_emit_time,
+                                        &mut last_emit_bytes,
                                     );
-
-                                    Ok(())
-                                });
-                            }
-
-                            let mut transfer_err: Option<AppError> = None;
-                            while let Some(res) = join_set.join_next().await {
-                                match res {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => {
-                                        transfer_err = Some(e);
-                                        join_set.abort_all();
-                                        break;
-                                    }
-                                    Err(join_err) if !join_err.is_cancelled() => {
-                                        transfer_err = Some(AppError::Ssh(format!(
-                                            "Transfer task panicked: {join_err}"
-                                        )));
-                                        join_set.abort_all();
-                                        break;
-                                    }
-                                    Err(_) => {}
                                 }
-                            }
 
-                            last_emit_bytes = transferred_total.load(Ordering::Relaxed);
-                            last_files_completed = Some(files_completed.load(Ordering::Relaxed));
-
-                            if let Some(e) = transfer_err {
-                                Err(e)
-                            } else {
-                                Ok(last_emit_bytes)
-                            }
-                        }
-                    }
-                }
-            }
-            TransferDirection::Download => {
-                emit_preparing_stage(
-                    &state.transfers,
-                    &app,
-                    &transfer_id,
-                    0,
-                    Some(0),
-                    "Scanning remote folder…".to_string(),
-                )
-                .await;
-                match collect_remote_tree(&conn, &request.remote_path).await {
-                    Err(e) => Err(e),
-                    Ok((rel_dirs, rel_files, total_bytes)) => {
-                        let total_files = rel_files.len() as u32;
-                        let total_dirs = rel_dirs.len();
-                        last_total = total_bytes;
-                        last_files_total = Some(total_files);
-                        last_files_completed = Some(0);
-
-                        emit_preparing_stage(
-                            &state.transfers,
-                            &app,
-                            &transfer_id,
-                            total_bytes,
-                            Some(total_files),
-                            if total_dirs > 0 {
-                                format!("Creating local folders (0/{total_dirs})…")
-                            } else {
-                                "Preparing download…".to_string()
-                            },
-                        )
-                        .await;
-
-                        let local_root = PathBuf::from(&request.local_path);
-                        let dir_res = create_local_dirs_parallel(
-                            &limiter,
-                            &local_root,
-                            &rel_dirs,
-                            &app,
-                            &transfer_id,
-                            total_bytes,
-                            total_files,
-                        )
-                        .await;
-
-                        if let Err(e) = dir_res {
-                            Err(e)
-                        } else {
-                            mark_transfer_in_progress(
-                                &state.transfers,
-                                &app,
-                                &transfer_id,
-                                true,
-                                total_bytes,
-                                Some(total_files),
-                            )
-                            .await;
-                            let transferred_total = Arc::new(AtomicU64::new(0));
-                            let files_completed = Arc::new(AtomicU32::new(0));
-                            let last_emit =
-                                Arc::new(std::sync::Mutex::new((Instant::now(), 0u64)));
-                            let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
-
-                            emit_progress(
-                                &app,
-                                &transfer_id,
-                                true,
-                                0,
-                                total_bytes,
-                                Some(total_files),
-                                Some(0),
-                                None,
-                                true,
-                                &mut last_emit_time,
-                                &mut last_emit_bytes,
-                            );
-
-                            let mut path_err: Option<AppError> = None;
-                            let mut resolved_files = Vec::with_capacity(rel_files.len());
-                            for (abs_remote, rel_path, _size) in rel_files {
-                                match local_fs::resolve_safe_local_child(&local_root, &rel_path) {
-                                    Ok(p) => resolved_files.push((abs_remote, rel_path, p)),
-                                    Err(e) => {
-                                        path_err = Some(e);
+                                for (abs_local, rel_path, _size) in rel_files {
+                                    if cancel_token.load(Ordering::Acquire) {
                                         break;
                                     }
-                                }
-                            }
-
-                            if let Some(e) = path_err {
-                                Err(e)
-                            } else {
-                                for (abs_remote, rel_path, target_local) in resolved_files {
+                                    let target_remote = join_remote(&request.remote_path, &rel_path);
                                     let conn_clone = Arc::clone(&conn);
                                     let limiter_clone = Arc::clone(&limiter);
                                     let app_clone = app.clone();
                                     let id_clone = transfer_id.clone();
+                                    let sid_clone = session_id.clone();
+                                    let cancel_clone = Arc::clone(&cancel_token);
                                     let transferred_clone = Arc::clone(&transferred_total);
                                     let completed_clone = Arc::clone(&files_completed);
+                                    let tracker_clone = Arc::clone(&speed_tracker_arc);
                                     let last_emit_clone = Arc::clone(&last_emit);
 
                                     join_set.spawn(async move {
                                         let _permit = limiter_clone.acquire().await;
-                                        if let Some(parent) = target_local.parent() {
-                                            let _ = tokio::fs::create_dir_all(parent).await;
+                                        if cancel_clone.load(Ordering::Acquire) {
+                                            return Err(AppError::Cancelled);
                                         }
                                         let mut prev_reported: u64 = 0;
 
-                                        let mut on_file_progress =
-                                            |file_done: u64, _file_total: u64| {
-                                                let delta = file_done.saturating_sub(prev_reported);
-                                                prev_reported = file_done;
-                                                let overall = transferred_clone
-                                                    .fetch_add(delta, Ordering::Relaxed)
-                                                    .saturating_add(delta);
+                                        let mut on_file_progress = |file_done: u64, _file_total: u64| {
+                                            let delta = file_done.saturating_sub(prev_reported);
+                                            prev_reported = file_done;
+                                            let overall = transferred_clone
+                                                .fetch_add(delta, Ordering::Relaxed)
+                                                .saturating_add(delta);
 
-                                                let should_emit = {
-                                                    let mut guard = last_emit_clone
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    let now = Instant::now();
-                                                    if overall.saturating_sub(guard.1)
-                                                        >= PROGRESS_BYTE_INTERVAL
-                                                        || now.duration_since(guard.0)
-                                                            >= PROGRESS_TIME_INTERVAL
-                                                    {
-                                                        guard.0 = now;
-                                                        guard.1 = overall;
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                };
-
-                                                if should_emit {
-                                                    let done_files =
-                                                        completed_clone.load(Ordering::Relaxed);
-                                                    let _ = app_clone.emit(
-                                                        "transfer://progress",
-                                                        TransferProgressEvent {
-                                                            id: id_clone.clone(),
-                                                            is_dir: true,
-                                                            transferred_bytes: overall,
-                                                            total_bytes,
-                                                            files_total: Some(total_files),
-                                                            files_completed: Some(done_files),
-                                                            current_file: Some(rel_path.clone()),
-                                                            status: TransferStatus::InProgress,
-                                                            error: None,
-                                                        },
-                                                    );
+                                            let should_emit = {
+                                                let mut guard = last_emit_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let now = Instant::now();
+                                                if overall.saturating_sub(guard.1)
+                                                    >= PROGRESS_BYTE_INTERVAL
+                                                    || now.duration_since(guard.0)
+                                                        >= PROGRESS_TIME_INTERVAL
+                                                {
+                                                    guard.0 = now;
+                                                    guard.1 = overall;
+                                                    true
+                                                } else {
+                                                    false
                                                 }
                                             };
+
+                                            if should_emit {
+                                                let (speed_bytes_per_sec, eta_secs) = {
+                                                    let mut tracker = tracker_clone
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    tracker.update(overall, total_bytes)
+                                                };
+                                                let done_files =
+                                                    completed_clone.load(Ordering::Relaxed);
+                                                let _ = app_clone.emit(
+                                                    "transfer://progress",
+                                                    TransferProgressEvent {
+                                                        id: id_clone.clone(),
+                                                        session_id: Some(sid_clone.clone()),
+                                                        is_dir: true,
+                                                        transferred_bytes: overall,
+                                                        total_bytes,
+                                                        files_total: Some(total_files),
+                                                        files_completed: Some(done_files),
+                                                        current_file: Some(rel_path.clone()),
+                                                        speed_bytes_per_sec,
+                                                        eta_secs,
+                                                        can_resume: false,
+                                                        status: TransferStatus::InProgress,
+                                                        error: None,
+                                                    },
+                                                );
+                                            }
+                                        };
 
                                         let written = match conn_clone.protocol {
                                             Protocol::Sftp => {
                                                 if let Some(sftp_session) = &conn_clone.sftp {
-                                                    sftp::download_file(
+                                                    sftp_resume::upload_file_with_options(
                                                         sftp_session,
-                                                        &abs_remote,
-                                                        &target_local,
+                                                        &abs_local,
+                                                        &target_remote,
+                                                        0,
+                                                        Some(cancel_clone.as_ref()),
                                                         &mut on_file_progress,
                                                     )
                                                     .await?
@@ -1047,10 +1101,11 @@ pub async fn transfer_file(
                                                 }
                                             }
                                             Protocol::Scp => {
-                                                scp::download_file(
+                                                scp::upload_file_cancellable(
                                                     &conn_clone,
-                                                    &abs_remote,
-                                                    &target_local,
+                                                    &abs_local,
+                                                    &target_remote,
+                                                    Some(cancel_clone.as_ref()),
                                                     &mut on_file_progress,
                                                 )
                                                 .await?
@@ -1068,6 +1123,13 @@ pub async fn transfer_file(
                                         let done_files =
                                             completed_clone.fetch_add(1, Ordering::Relaxed) + 1;
 
+                                        let (speed_bytes_per_sec, eta_secs) = {
+                                            let mut tracker = tracker_clone
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            tracker.update(overall, total_bytes)
+                                        };
+
                                         {
                                             let mut guard = last_emit_clone
                                                 .lock()
@@ -1080,12 +1142,16 @@ pub async fn transfer_file(
                                             "transfer://progress",
                                             TransferProgressEvent {
                                                 id: id_clone,
+                                                session_id: Some(sid_clone),
                                                 is_dir: true,
                                                 transferred_bytes: overall,
                                                 total_bytes,
                                                 files_total: Some(total_files),
                                                 files_completed: Some(done_files),
                                                 current_file: Some(rel_path),
+                                                speed_bytes_per_sec,
+                                                eta_secs,
+                                                can_resume: false,
                                                 status: TransferStatus::InProgress,
                                                 error: None,
                                             },
@@ -1116,13 +1182,322 @@ pub async fn transfer_file(
                                 }
 
                                 last_emit_bytes = transferred_total.load(Ordering::Relaxed);
-                                last_files_completed =
-                                    Some(files_completed.load(Ordering::Relaxed));
+                                last_files_completed = Some(files_completed.load(Ordering::Relaxed));
 
                                 if let Some(e) = transfer_err {
                                     Err(e)
+                                } else if cancel_token.load(Ordering::Acquire) {
+                                    Err(AppError::Cancelled)
                                 } else {
                                     Ok(last_emit_bytes)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TransferDirection::Download => {
+                emit_preparing_stage(
+                    &state.transfers,
+                    &app,
+                    &transfer_id,
+                    &session_id,
+                    0,
+                    Some(0),
+                    "Scanning remote folder…".to_string(),
+                )
+                .await;
+                if cancel_token.load(Ordering::Acquire) {
+                    Err(AppError::Cancelled)
+                } else {
+                    match collect_remote_tree(&conn, &request.remote_path).await {
+                        Err(e) => Err(e),
+                        Ok((rel_dirs, rel_files, total_bytes)) => {
+                            let total_files = rel_files.len() as u32;
+                            let total_dirs = rel_dirs.len();
+                            last_total = total_bytes;
+                            last_files_total = Some(total_files);
+                            last_files_completed = Some(0);
+
+                            emit_preparing_stage(
+                                &state.transfers,
+                                &app,
+                                &transfer_id,
+                                &session_id,
+                                total_bytes,
+                                Some(total_files),
+                                if total_dirs > 0 {
+                                    format!("Creating local folders (0/{total_dirs})…")
+                                } else {
+                                    "Preparing download…".to_string()
+                                },
+                            )
+                            .await;
+
+                            let local_root = PathBuf::from(&request.local_path);
+                            let dir_res = create_local_dirs_parallel(
+                                &limiter,
+                                &local_root,
+                                &rel_dirs,
+                                &app,
+                                &transfer_id,
+                                &session_id,
+                                &cancel_token,
+                                total_bytes,
+                                total_files,
+                            )
+                            .await;
+
+                            if let Err(e) = dir_res {
+                                Err(e)
+                            } else {
+                                mark_transfer_in_progress(
+                                    &state.transfers,
+                                    &app,
+                                    &transfer_id,
+                                    &session_id,
+                                    true,
+                                    total_bytes,
+                                    Some(total_files),
+                                )
+                                .await;
+                                let transferred_total = Arc::new(AtomicU64::new(0));
+                                let files_completed = Arc::new(AtomicU32::new(0));
+                                let speed_tracker_arc =
+                                    Arc::new(std::sync::Mutex::new(SpeedTracker::new(
+                                        DEFAULT_SPEED_WINDOW,
+                                    )));
+                                let last_emit =
+                                    Arc::new(std::sync::Mutex::new((Instant::now(), 0u64)));
+                                let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
+
+                                {
+                                    let mut tracker = speed_tracker_arc
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    emit_progress(
+                                        &app,
+                                        &transfer_id,
+                                        &session_id,
+                                        true,
+                                        0,
+                                        total_bytes,
+                                        Some(total_files),
+                                        Some(0),
+                                        None,
+                                        &mut tracker,
+                                        true,
+                                        &mut last_emit_time,
+                                        &mut last_emit_bytes,
+                                    );
+                                }
+
+                                let mut path_err: Option<AppError> = None;
+                                let mut resolved_files = Vec::with_capacity(rel_files.len());
+                                for (abs_remote, rel_path, _size) in rel_files {
+                                    match local_fs::resolve_safe_local_child(&local_root, &rel_path) {
+                                        Ok(p) => resolved_files.push((abs_remote, rel_path, p)),
+                                        Err(e) => {
+                                            path_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if let Some(e) = path_err {
+                                    Err(e)
+                                } else {
+                                    for (abs_remote, rel_path, target_local) in resolved_files {
+                                        if cancel_token.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let conn_clone = Arc::clone(&conn);
+                                        let limiter_clone = Arc::clone(&limiter);
+                                        let app_clone = app.clone();
+                                        let id_clone = transfer_id.clone();
+                                        let sid_clone = session_id.clone();
+                                        let cancel_clone = Arc::clone(&cancel_token);
+                                        let transferred_clone = Arc::clone(&transferred_total);
+                                        let completed_clone = Arc::clone(&files_completed);
+                                        let tracker_clone = Arc::clone(&speed_tracker_arc);
+                                        let last_emit_clone = Arc::clone(&last_emit);
+
+                                        join_set.spawn(async move {
+                                            let _permit = limiter_clone.acquire().await;
+                                            if cancel_clone.load(Ordering::Acquire) {
+                                                return Err(AppError::Cancelled);
+                                            }
+                                            if let Some(parent) = target_local.parent() {
+                                                let _ = tokio::fs::create_dir_all(parent).await;
+                                            }
+                                            let mut prev_reported: u64 = 0;
+
+                                            let mut on_file_progress =
+                                                |file_done: u64, _file_total: u64| {
+                                                    let delta = file_done.saturating_sub(prev_reported);
+                                                    prev_reported = file_done;
+                                                    let overall = transferred_clone
+                                                        .fetch_add(delta, Ordering::Relaxed)
+                                                        .saturating_add(delta);
+
+                                                    let should_emit = {
+                                                        let mut guard = last_emit_clone
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        let now = Instant::now();
+                                                        if overall.saturating_sub(guard.1)
+                                                            >= PROGRESS_BYTE_INTERVAL
+                                                            || now.duration_since(guard.0)
+                                                                >= PROGRESS_TIME_INTERVAL
+                                                        {
+                                                            guard.0 = now;
+                                                            guard.1 = overall;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    };
+
+                                                    if should_emit {
+                                                        let (speed_bytes_per_sec, eta_secs) = {
+                                                            let mut tracker = tracker_clone
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            tracker.update(overall, total_bytes)
+                                                        };
+                                                        let done_files =
+                                                            completed_clone.load(Ordering::Relaxed);
+                                                        let _ = app_clone.emit(
+                                                            "transfer://progress",
+                                                            TransferProgressEvent {
+                                                                id: id_clone.clone(),
+                                                                session_id: Some(sid_clone.clone()),
+                                                                is_dir: true,
+                                                                transferred_bytes: overall,
+                                                                total_bytes,
+                                                                files_total: Some(total_files),
+                                                                files_completed: Some(done_files),
+                                                                current_file: Some(rel_path.clone()),
+                                                                speed_bytes_per_sec,
+                                                                eta_secs,
+                                                                can_resume: false,
+                                                                status: TransferStatus::InProgress,
+                                                                error: None,
+                                                            },
+                                                        );
+                                                    }
+                                                };
+
+                                            let written = match conn_clone.protocol {
+                                                Protocol::Sftp => {
+                                                    if let Some(sftp_session) = &conn_clone.sftp {
+                                                        sftp_resume::download_file_with_options(
+                                                            sftp_session,
+                                                            &abs_remote,
+                                                            &target_local,
+                                                            0,
+                                                            Some(cancel_clone.as_ref()),
+                                                            &mut on_file_progress,
+                                                        )
+                                                        .await?
+                                                    } else {
+                                                        return Err(AppError::Sftp(
+                                                            "SFTP subsystem is not initialized".into(),
+                                                        ));
+                                                    }
+                                                }
+                                                Protocol::Scp => {
+                                                    scp::download_file_cancellable(
+                                                        &conn_clone,
+                                                        &abs_remote,
+                                                        &target_local,
+                                                        Some(cancel_clone.as_ref()),
+                                                        &mut on_file_progress,
+                                                    )
+                                                    .await?
+                                                }
+                                            };
+
+                                            let rem = written.saturating_sub(prev_reported);
+                                            let overall = if rem > 0 {
+                                                transferred_clone
+                                                    .fetch_add(rem, Ordering::Relaxed)
+                                                    .saturating_add(rem)
+                                            } else {
+                                                transferred_clone.load(Ordering::Relaxed)
+                                            };
+                                            let done_files =
+                                                completed_clone.fetch_add(1, Ordering::Relaxed) + 1;
+
+                                            let (speed_bytes_per_sec, eta_secs) = {
+                                                let mut tracker = tracker_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                tracker.update(overall, total_bytes)
+                                            };
+
+                                            {
+                                                let mut guard = last_emit_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.0 = Instant::now();
+                                                guard.1 = overall;
+                                            }
+
+                                            let _ = app_clone.emit(
+                                                "transfer://progress",
+                                                TransferProgressEvent {
+                                                    id: id_clone,
+                                                    session_id: Some(sid_clone),
+                                                    is_dir: true,
+                                                    transferred_bytes: overall,
+                                                    total_bytes,
+                                                    files_total: Some(total_files),
+                                                    files_completed: Some(done_files),
+                                                    current_file: Some(rel_path),
+                                                    speed_bytes_per_sec,
+                                                    eta_secs,
+                                                    can_resume: false,
+                                                    status: TransferStatus::InProgress,
+                                                    error: None,
+                                                },
+                                            );
+
+                                            Ok(())
+                                        });
+                                    }
+
+                                    let mut transfer_err: Option<AppError> = None;
+                                    while let Some(res) = join_set.join_next().await {
+                                        match res {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                transfer_err = Some(e);
+                                                join_set.abort_all();
+                                                break;
+                                            }
+                                            Err(join_err) if !join_err.is_cancelled() => {
+                                                transfer_err = Some(AppError::Ssh(format!(
+                                                    "Transfer task panicked: {join_err}"
+                                                )));
+                                                join_set.abort_all();
+                                                break;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+
+                                    last_emit_bytes = transferred_total.load(Ordering::Relaxed);
+                                    last_files_completed =
+                                        Some(files_completed.load(Ordering::Relaxed));
+
+                                    if let Some(e) = transfer_err {
+                                        Err(e)
+                                    } else if cancel_token.load(Ordering::Acquire) {
+                                        Err(AppError::Cancelled)
+                                    } else {
+                                        Ok(last_emit_bytes)
+                                    }
                                 }
                             }
                         }
@@ -1133,11 +1508,34 @@ pub async fn transfer_file(
     };
 
     let (final_record, returned_err) = match result {
+        Ok(_) if skipped => (
+            TransferRecord {
+                id: transfer_id.clone(),
+                session_id: Some(session_id),
+                direction: request.direction,
+                protocol: conn.protocol,
+                local_path: request.local_path,
+                remote_path: request.remote_path,
+                is_dir: request.is_dir,
+                total_bytes: last_total,
+                transferred_bytes: 0,
+                files_total: last_files_total,
+                files_completed: last_files_completed,
+                current_file: None,
+                speed_bytes_per_sec: 0.0,
+                eta_secs: None,
+                can_resume: false,
+                status: TransferStatus::Skipped,
+                error: None,
+            },
+            None,
+        ),
         Ok(bytes) => {
             let total = if last_total > 0 { last_total } else { bytes };
             (
                 TransferRecord {
                     id: transfer_id.clone(),
+                    session_id: Some(session_id),
                     direction: request.direction,
                     protocol: conn.protocol,
                     local_path: request.local_path,
@@ -1148,15 +1546,19 @@ pub async fn transfer_file(
                     files_total: last_files_total,
                     files_completed: last_files_completed,
                     current_file: None,
+                    speed_bytes_per_sec: 0.0,
+                    eta_secs: Some(0),
+                    can_resume: false,
                     status: TransferStatus::Completed,
                     error: None,
                 },
                 None,
             )
         }
-        Err(err) => (
+        Err(err) if is_cancelled_error(&err, cancel_token.as_ref()) => (
             TransferRecord {
                 id: transfer_id.clone(),
+                session_id: Some(session_id),
                 direction: request.direction,
                 protocol: conn.protocol,
                 local_path: request.local_path,
@@ -1167,6 +1569,41 @@ pub async fn transfer_file(
                 files_total: last_files_total,
                 files_completed: last_files_completed,
                 current_file: last_current_file,
+                speed_bytes_per_sec: 0.0,
+                eta_secs: None,
+                can_resume: can_resume_transfer(
+                    conn.protocol,
+                    request.is_dir,
+                    last_emit_bytes,
+                    last_total,
+                ),
+                status: TransferStatus::Cancelled,
+                error: None,
+            },
+            None,
+        ),
+        Err(err) => (
+            TransferRecord {
+                id: transfer_id.clone(),
+                session_id: Some(session_id),
+                direction: request.direction,
+                protocol: conn.protocol,
+                local_path: request.local_path,
+                remote_path: request.remote_path,
+                is_dir: request.is_dir,
+                total_bytes: last_total,
+                transferred_bytes: last_emit_bytes,
+                files_total: last_files_total,
+                files_completed: last_files_completed,
+                current_file: last_current_file,
+                speed_bytes_per_sec: 0.0,
+                eta_secs: None,
+                can_resume: can_resume_transfer(
+                    conn.protocol,
+                    request.is_dir,
+                    last_emit_bytes,
+                    last_total,
+                ),
                 status: TransferStatus::Failed,
                 error: Some(err.to_string()),
             },
@@ -1185,12 +1622,16 @@ pub async fn transfer_file(
         "transfer://progress",
         TransferProgressEvent {
             id: final_record.id.clone(),
+            session_id: final_record.session_id.clone(),
             is_dir: final_record.is_dir,
             transferred_bytes: final_record.transferred_bytes,
             total_bytes: final_record.total_bytes,
             files_total: final_record.files_total,
             files_completed: final_record.files_completed,
             current_file: final_record.current_file.clone(),
+            speed_bytes_per_sec: final_record.speed_bytes_per_sec,
+            eta_secs: final_record.eta_secs,
+            can_resume: final_record.can_resume,
             status: final_record.status,
             error: final_record.error.clone(),
         },
@@ -1292,7 +1733,7 @@ pub async fn connect_profile(
     secret_override: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<SessionInfo, AppError> {
+) -> Result<ConnectOutcome, AppError> {
     let (stored, resolved_secret) = {
         let _guard = state.profiles_lock.lock().await;
         let config_dir = app
@@ -1330,6 +1771,7 @@ pub async fn connect_profile(
             key_path: stored.key_path.clone().unwrap_or_default(),
             passphrase: resolved_secret.map(|s| (*s).clone()),
         },
+        SavedAuthType::Agent => AuthMethod::Agent,
     };
 
     let config = ConnectionConfig {
@@ -1338,37 +1780,148 @@ pub async fn connect_profile(
         username: stored.username.clone(),
         protocol: stored.protocol,
         auth,
+        proxy_jump: stored.proxy_jump.clone(),
         strict_host_key_checking: stored.strict_host_key_checking,
     };
 
-    let (conn, initial_remote_path) = ssh::connect_ssh(&config).await?;
-    let info = SessionInfo {
-        session_id: conn.session_id.clone(),
-        host: conn.host.clone(),
-        port: conn.port,
-        username: conn.username.clone(),
-        protocol: conn.protocol,
-        initial_remote_path,
-    };
+    match ssh::connect_ssh(&config).await? {
+        ConnectSshResult::HostKeyPrompt(prompt) => Ok(ConnectOutcome::HostKeyPrompt { prompt }),
+        ConnectSshResult::Connected(conn, initial_remote_path) => {
+            let info = SessionInfo {
+                session_id: conn.session_id.clone(),
+                host: conn.host.clone(),
+                port: conn.port,
+                username: conn.username.clone(),
+                protocol: conn.protocol,
+                initial_remote_path,
+            };
 
-    let previous = {
-        let mut guard = state.connection.lock().await;
-        guard.replace(Arc::new(conn))
-    };
+            state.insert_session(Arc::new(conn)).await;
 
-    if let Some(prev) = previous {
-        prev.disconnect_all("Replaced by new session").await;
-    }
+            // Best-effort update of last_connected_ms.
+            {
+                let _guard = state.profiles_lock.lock().await;
+                if let Ok(path) = resolve_profiles_path(&app) {
+                    let _ = profiles::mark_last_connected(&path, &profile_id);
+                }
+            }
 
-    // Best-effort update of last_connected_ms.
-    {
-        let _guard = state.profiles_lock.lock().await;
-        if let Ok(path) = resolve_profiles_path(&app) {
-            let _ = profiles::mark_last_connected(&path, &profile_id);
+            Ok(ConnectOutcome::Connected { session: info })
         }
     }
+}
 
-    Ok(info)
+#[tauri::command]
+pub fn import_ssh_config() -> Result<Vec<ImportedSshHost>, AppError> {
+    config_import::read_ssh_config()
+}
+
+#[tauri::command]
+pub fn trust_host_key(
+    host: String,
+    port: u16,
+    key_base64: String,
+    algorithm: String,
+) -> Result<(), AppError> {
+    host_keys::trust_and_save_host_key(&host, port, &key_base64, &algorithm)
+}
+
+#[tauri::command]
+pub async fn chmod_remote_entry(
+    path: String,
+    mode_octal: String,
+    recursive: bool,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    let mode = tools::parse_octal_mode(&mode_octal)?;
+    tools::chmod_entry(&conn, &path, mode, recursive).await
+}
+
+#[tauri::command]
+pub async fn preview_local_file(path: String) -> Result<FilePreview, AppError> {
+    tools::preview_local_file(&path).await
+}
+
+#[tauri::command]
+pub async fn preview_remote_file(
+    path: String,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<FilePreview, AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    tools::preview_remote_file(&conn, &path).await
+}
+
+#[tauri::command]
+pub async fn compress_remote_entries(
+    base_dir: String,
+    names: Vec<String>,
+    archive_name: String,
+    format: String,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    tools::compress_remote_entries(&conn, &base_dir, &names, &archive_name, &format).await
+}
+
+#[tauri::command]
+pub async fn extract_remote_archive(
+    archive_path: String,
+    dest_dir: String,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    tools::extract_remote_archive(&conn, &archive_path, &dest_dir).await
+}
+
+#[tauri::command]
+pub async fn open_terminal(
+    cols: u32,
+    rows: u32,
+    initial_dir: Option<String>,
+    session_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
+    state
+        .terminals
+        .open_terminal(app, &conn, cols, rows, initial_dir.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn write_terminal(
+    terminal_id: String,
+    data: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.terminals.write_terminal(&terminal_id, &data).await
+}
+
+#[tauri::command]
+pub async fn resize_terminal(
+    terminal_id: String,
+    cols: u32,
+    rows: u32,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state
+        .terminals
+        .resize_terminal(&terminal_id, cols, rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn close_terminal(
+    terminal_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.terminals.close_terminal(&terminal_id).await
 }
 
 #[tauri::command]
@@ -1504,12 +2057,10 @@ pub async fn delete_local_entry(
 #[tauri::command]
 pub async fn create_remote_dir(
     path: String,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
     if let Some(sftp_session) = &conn.sftp {
         sftp::create_dir(sftp_session, &path).await
     } else {
@@ -1521,12 +2072,10 @@ pub async fn create_remote_dir(
 pub async fn rename_remote_entry(
     from: String,
     to: String,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
     if let Some(sftp_session) = &conn.sftp {
         sftp::rename_entry(sftp_session, &from, &to).await
     } else {
@@ -1537,16 +2086,14 @@ pub async fn rename_remote_entry(
 #[tauri::command]
 pub async fn delete_remote_entries(
     targets: Vec<DeleteTarget>,
+    session_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if targets.is_empty() {
         return Err(AppError::InvalidInput("No items specified for deletion".into()));
     }
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
     let delete_id = Uuid::new_v4().to_string();
     let target_label = if targets.len() == 1 {
         targets[0].path.clone()
@@ -1637,10 +2184,11 @@ pub async fn delete_remote_entries(
 pub async fn delete_remote_entry(
     path: String,
     is_dir: bool,
+    session_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    delete_remote_entries(vec![DeleteTarget { path, is_dir }], app, state).await
+    delete_remote_entries(vec![DeleteTarget { path, is_dir }], session_id, app, state).await
 }
 
 #[tauri::command]
@@ -1660,13 +2208,11 @@ pub async fn clear_completed_transfers(
 #[tauri::command]
 pub async fn open_remote_file_for_edit(
     remote_path: String,
+    session_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RemoteEditSession, AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
+    let conn = state.resolve_connection(session_id.as_deref()).await?;
 
     let file_name = remote_path
         .rsplit('/')
@@ -1754,14 +2300,10 @@ pub async fn open_remote_file_for_edit(
 #[tauri::command]
 pub async fn save_remote_edit(
     edit_id: String,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let conn = {
-        let guard = state.connection.lock().await;
-        guard.clone().ok_or(AppError::NotConnected)?
-    };
-
-    let (local_temp_path, remote_path, session_id, last_synced_hash, last_notified_hash) = {
+    let (local_temp_path, remote_path, edit_session_id, last_synced_hash, last_notified_hash) = {
         let edits = state.remote_edits.lock().await;
         let edit = edits
             .get(&edit_id)
@@ -1775,9 +2317,13 @@ pub async fn save_remote_edit(
         )
     };
 
-    if conn.session_id != session_id {
-        return Err(AppError::NotConnected);
+    if let Some(requested_sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if requested_sid != edit_session_id {
+            return Err(AppError::NotConnected);
+        }
     }
+
+    let conn = state.resolve_connection(Some(&edit_session_id)).await?;
 
     let (new_hash, _) = remote_edit::hash_file(Path::new(&local_temp_path)).await?;
 

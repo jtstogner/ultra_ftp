@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use russh::client::Handle;
 use russh::ChannelMsg;
@@ -94,11 +95,27 @@ pub async fn upload_file<F>(
     conn: &ActiveConnection,
     local_path: impl AsRef<Path>,
     remote_path: &str,
+    on_progress: F,
+) -> Result<u64, AppError>
+where
+    F: FnMut(u64, u64),
+{
+    upload_file_cancellable(conn, local_path, remote_path, None, on_progress).await
+}
+
+pub async fn upload_file_cancellable<F>(
+    conn: &ActiveConnection,
+    local_path: impl AsRef<Path>,
+    remote_path: &str,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<u64, AppError>
 where
     F: FnMut(u64, u64),
 {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(AppError::Cancelled);
+    }
     let local_path = local_path.as_ref();
     let mut local_file = fs::File::open(local_path)
         .await
@@ -147,6 +164,10 @@ where
     let mut transferred: u64 = 0;
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = stream.shutdown().await;
+            return Err(AppError::Cancelled);
+        }
         let n = local_file
             .read(&mut buf)
             .await
@@ -180,11 +201,27 @@ pub async fn download_file<F>(
     conn: &ActiveConnection,
     remote_path: &str,
     local_path: impl AsRef<Path>,
+    on_progress: F,
+) -> Result<u64, AppError>
+where
+    F: FnMut(u64, u64),
+{
+    download_file_cancellable(conn, remote_path, local_path, None, on_progress).await
+}
+
+pub async fn download_file_cancellable<F>(
+    conn: &ActiveConnection,
+    remote_path: &str,
+    local_path: impl AsRef<Path>,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<u64, AppError>
 where
     F: FnMut(u64, u64),
 {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(AppError::Cancelled);
+    }
     let local_path = local_path.as_ref();
     let (_lease, channel) = conn.open_exec_channel().await?;
     let cmd = format!("scp -f -- {}", shell_quote(remote_path));
@@ -242,6 +279,11 @@ where
     let mut buf = vec![0u8; CHUNK_SIZE];
 
     while remaining > 0 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = stream.shutdown().await;
+            let _ = local_file.flush().await;
+            return Err(AppError::Cancelled);
+        }
         let to_read = remaining.min(CHUNK_SIZE as u64) as usize;
         let read_n = stream
             .read(&mut buf[..to_read])
@@ -331,6 +373,55 @@ pub async fn exec_pwd(ssh: &Handle<SshClientHandler>) -> Result<String, AppError
     } else {
         Ok(trimmed.to_string())
     }
+}
+
+pub async fn exec_stat_entry(
+    conn: &ActiveConnection,
+    path: &str,
+) -> Result<Option<FileEntry>, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cmd = format!("ls -ld -- {}", shell_quote(trimmed));
+    let output = match exec_capture(conn, &cmd).await {
+        Ok(out) => out,
+        Err(_) => return Ok(None),
+    };
+    let Some(line) = output.lines().find(|l| !l.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = line
+        .split_whitespace()
+        .collect();
+    if parts.len() < 5 {
+        return Ok(None);
+    }
+    let perms = parts[0];
+    let is_dir = perms.starts_with('d');
+    let is_symlink = perms.starts_with('l');
+    let size = if is_dir {
+        0
+    } else {
+        parts[4].parse::<u64>().unwrap_or(0)
+    };
+    let name = trimmed
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string();
+
+    Ok(Some(FileEntry {
+        name,
+        path: trimmed.to_string(),
+        is_dir,
+        is_symlink,
+        size,
+        modified_ms: None,
+        permissions: perms.get(1..).map(|s| s.to_string()),
+    }))
 }
 
 pub async fn exec_list_dir(

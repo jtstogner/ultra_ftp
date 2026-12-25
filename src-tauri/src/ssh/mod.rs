@@ -1,5 +1,11 @@
+pub mod agent;
+pub mod config_import;
+pub mod host_keys;
 pub mod scp;
 pub mod sftp;
+pub mod sftp_resume;
+pub mod terminal;
+pub mod tools;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,10 +28,15 @@ const MAX_OPEN_CHANNEL_ATTEMPTS: usize = 6;
 use crate::error::AppError;
 use crate::models::{AuthMethod, ConnectionConfig, Protocol};
 
+enum HostKeyCheckMode {
+    Prompt(Arc<StdMutex<Option<host_keys::HostKeyPromptInfo>>>),
+    StrictKnownHosts,
+}
+
 pub struct SshClientHandler {
     host: String,
     port: u16,
-    strict_host_key_checking: bool,
+    host_key_mode: HostKeyCheckMode,
 }
 
 impl client::Handler for SshClientHandler {
@@ -36,33 +47,41 @@ impl client::Handler for SshClientHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let pubkey = server_public_key.public_key();
-        match keys::check_known_hosts(&self.host, self.port, &pubkey) {
-            Ok(true) => Ok(true),
-            Err(keys::Error::KeyChanged { line }) => {
+        match host_keys::check_host_key(&self.host, self.port, &pubkey) {
+            Ok(None) => Ok(true),
+            Ok(Some(prompt)) => {
+                match &self.host_key_mode {
+                    HostKeyCheckMode::Prompt(slot) => {
+                        warn!(
+                            "Host key verification required for {}:{} ({:?})",
+                            self.host, self.port, prompt.status
+                        );
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(prompt);
+                    }
+                    HostKeyCheckMode::StrictKnownHosts => {
+                        warn!(
+                            "Rejecting unverified host key for {}:{} ({:?}) on secondary connection",
+                            self.host, self.port, prompt.status
+                        );
+                    }
+                }
+                Ok(false)
+            }
+            Err(err) => {
                 error!(
-                    "Host key mismatch for {}:{} (known_hosts line {}); rejecting connection",
-                    self.host, self.port, line
+                    "Host key verification error for {}:{}: {err}; rejecting connection",
+                    self.host, self.port
                 );
                 Ok(false)
             }
-            Ok(false) | Err(_) => {
-                let fp = pubkey.fingerprint(HashAlg::Sha256);
-                if self.strict_host_key_checking {
-                    warn!(
-                        "Unknown host key for {}:{} ({}); strict checking enabled, rejecting",
-                        self.host, self.port, fp
-                    );
-                    Ok(false)
-                } else {
-                    warn!(
-                        "Accepting unknown host key for {}:{} ({}) under non-strict TOFU policy",
-                        self.host, self.port, fp
-                    );
-                    Ok(true)
-                }
-            }
         }
     }
+}
+
+pub enum ConnectSshResult {
+    Connected(ActiveConnection, String),
+    HostKeyPrompt(host_keys::HostKeyPromptInfo),
 }
 
 struct SessionConfig(ConnectionConfig);
@@ -76,6 +95,7 @@ impl Drop for SessionConfig {
                     p.zeroize();
                 }
             }
+            AuthMethod::Agent => {}
         }
     }
 }
@@ -182,6 +202,7 @@ pub struct ActiveConnection {
     pub username: String,
     pub protocol: Protocol,
     pub ssh: Arc<Handle<SshClientHandler>>,
+    jump_ssh: Option<Arc<Handle<SshClientHandler>>>,
     pub sftp: Option<Arc<SftpSession>>,
     config: SessionConfig,
     pool: SshPool,
@@ -233,7 +254,7 @@ impl ActiveConnection {
                 }
 
                 let _guard = OpeningGuard { pool: &self.pool };
-                match open_authenticated_handle(&self.config.0).await {
+                match open_authenticated_handle(&self.config.0, self.jump_ssh.as_deref(), None).await {
                     Ok(new_handle) => {
                         let slot = {
                             let mut state =
@@ -359,6 +380,14 @@ impl ActiveConnection {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 handle.disconnect(Disconnect::ByApplication, reason, "en"),
+            )
+            .await;
+        }
+
+        if let Some(jump) = &self.jump_ssh {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                jump.disconnect(Disconnect::ByApplication, reason, "en"),
             )
             .await;
         }
@@ -611,46 +640,129 @@ async fn open_sftp_session(ssh: &Handle<SshClientHandler>) -> Result<SftpSession
         .map_err(|e| AppError::Sftp(format!("failed to initialize SFTP session: {e}")))
 }
 
-async fn open_authenticated_handle(
-    config: &ConnectionConfig,
-) -> Result<Arc<Handle<SshClientHandler>>, AppError> {
-    let ssh_cfg = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        keepalive_interval: Some(Duration::from_secs(15)),
-        ..Default::default()
-    };
-
-    let handler = SshClientHandler {
-        host: config.host.trim().to_string(),
-        port: config.port,
-        strict_host_key_checking: config.strict_host_key_checking,
-    };
-
-    let mut session = tokio::time::timeout(
-        Duration::from_secs(15),
-        client::connect(Arc::new(ssh_cfg), (config.host.trim(), config.port), handler),
-    )
-    .await
-    .map_err(|_| AppError::Ssh("Connection timed out after 15 seconds".into()))?
-    .map_err(|e| AppError::Ssh(e.to_string()))?;
-
-    let username = config.username.trim();
-    match &config.auth {
+async fn authenticate_handle(
+    session: &mut Handle<SshClientHandler>,
+    username: &str,
+    auth: &AuthMethod,
+) -> Result<(), AppError> {
+    match auth {
         AuthMethod::Password { password } => {
-            authenticate_with_password(&mut session, username, password).await?;
+            authenticate_with_password(session, username, password).await
         }
         AuthMethod::PrivateKey {
             key_path,
             passphrase,
-        } => {
-            authenticate_with_key(&mut session, username, key_path, passphrase.as_deref()).await?;
-        }
+        } => authenticate_with_key(session, username, key_path, passphrase.as_deref()).await,
+        AuthMethod::Agent => agent::authenticate_with_agent(session, username).await,
     }
+}
 
+async fn authenticate_jump_handle(
+    session: &mut Handle<SshClientHandler>,
+    jump_user: &str,
+    target_auth: &AuthMethod,
+) -> Result<(), AppError> {
+    match agent::authenticate_with_agent(session, jump_user).await {
+        Ok(()) => Ok(()),
+        Err(agent_err) => match target_auth {
+            AuthMethod::Agent => Err(AppError::AuthFailed(format!(
+                "ProxyJump agent authentication failed: {agent_err}"
+            ))),
+            fallback => {
+                warn!("ProxyJump agent auth failed ({agent_err}); falling back to connection credentials");
+                authenticate_handle(session, jump_user, fallback)
+                    .await
+                    .map_err(|fb_err| {
+                        AppError::AuthFailed(format!(
+                            "ProxyJump authentication failed (agent: {agent_err}; fallback: {fb_err})"
+                        ))
+                    })
+            }
+        },
+    }
+}
+
+fn default_ssh_config() -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keepalive_interval: Some(Duration::from_secs(15)),
+        ..Default::default()
+    })
+}
+
+fn build_handler(
+    host: &str,
+    port: u16,
+    prompt_slot: Option<&Arc<StdMutex<Option<host_keys::HostKeyPromptInfo>>>>,
+) -> SshClientHandler {
+    SshClientHandler {
+        host: host.trim().to_string(),
+        port,
+        host_key_mode: match prompt_slot {
+            Some(slot) => HostKeyCheckMode::Prompt(Arc::clone(slot)),
+            None => HostKeyCheckMode::StrictKnownHosts,
+        },
+    }
+}
+
+async fn open_jump_handle(
+    jump_spec_str: &str,
+    target_config: &ConnectionConfig,
+    prompt_slot: Option<&Arc<StdMutex<Option<host_keys::HostKeyPromptInfo>>>>,
+) -> Result<Arc<Handle<SshClientHandler>>, AppError> {
+    let spec = agent::parse_jump_host(jump_spec_str)?;
+    let jump_user = spec
+        .username
+        .as_deref()
+        .unwrap_or_else(|| target_config.username.trim());
+    let handler = build_handler(&spec.host, spec.port, prompt_slot);
+
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(15),
+        client::connect(
+            default_ssh_config(),
+            (spec.host.as_str(), spec.port),
+            handler,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        AppError::Ssh(format!(
+            "ProxyJump connection to {}:{} timed out after 15 seconds",
+            spec.host, spec.port
+        ))
+    })?
+    .map_err(|e| AppError::Ssh(format!("ProxyJump connection failed: {e}")))?;
+
+    authenticate_jump_handle(&mut session, jump_user, &target_config.auth).await?;
     Ok(Arc::new(session))
 }
 
-pub async fn connect_ssh(config: &ConnectionConfig) -> Result<(ActiveConnection, String), AppError> {
+async fn open_authenticated_handle(
+    config: &ConnectionConfig,
+    jump_ssh: Option<&Handle<SshClientHandler>>,
+    prompt_slot: Option<&Arc<StdMutex<Option<host_keys::HostKeyPromptInfo>>>>,
+) -> Result<Arc<Handle<SshClientHandler>>, AppError> {
+    let ssh_cfg = default_ssh_config();
+    let handler = build_handler(&config.host, config.port, prompt_slot);
+
+    let mut session = if let Some(jump) = jump_ssh {
+        agent::connect_via_jump_host(jump, config.host.trim(), config.port, ssh_cfg, handler).await?
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            client::connect(ssh_cfg, (config.host.trim(), config.port), handler),
+        )
+        .await
+        .map_err(|_| AppError::Ssh("Connection timed out after 15 seconds".into()))?
+        .map_err(|e| AppError::Ssh(e.to_string()))?
+    };
+
+    authenticate_handle(&mut session, config.username.trim(), &config.auth).await?;
+    Ok(Arc::new(session))
+}
+
+pub async fn connect_ssh(config: &ConnectionConfig) -> Result<ConnectSshResult, AppError> {
     if config.host.trim().is_empty() {
         return Err(AppError::InvalidInput("Host cannot be empty".into()));
     }
@@ -661,7 +773,48 @@ pub async fn connect_ssh(config: &ConnectionConfig) -> Result<(ActiveConnection,
         return Err(AppError::InvalidInput("Port must be between 1 and 65535".into()));
     }
 
-    let ssh = open_authenticated_handle(config).await?;
+    let prompt_slot: Arc<StdMutex<Option<host_keys::HostKeyPromptInfo>>> =
+        Arc::new(StdMutex::new(None));
+
+    let jump_spec = config
+        .proxy_jump
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let jump_ssh = if let Some(spec_str) = jump_spec {
+        match open_jump_handle(spec_str, config, Some(&prompt_slot)).await {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let maybe_prompt = prompt_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(prompt) = maybe_prompt {
+                    return Ok(ConnectSshResult::HostKeyPrompt(prompt));
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let ssh = match open_authenticated_handle(config, jump_ssh.as_deref(), Some(&prompt_slot)).await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            if let Some(jump) = &jump_ssh {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    jump.disconnect(Disconnect::ByApplication, "Target connection failed", "en"),
+                )
+                .await;
+            }
+            let maybe_prompt = prompt_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(prompt) = maybe_prompt {
+                return Ok(ConnectSshResult::HostKeyPrompt(prompt));
+            }
+            return Err(err);
+        }
+    };
 
     let (sftp, initial_remote_path) = match config.protocol {
         Protocol::Sftp => {
@@ -714,12 +867,13 @@ pub async fn connect_ssh(config: &ConnectionConfig) -> Result<(ActiveConnection,
         username: config.username.trim().to_string(),
         protocol: config.protocol,
         ssh,
+        jump_ssh,
         sftp,
         config: SessionConfig(config.clone()),
         pool,
     };
 
-    Ok((conn, initial_remote_path))
+    Ok(ConnectSshResult::Connected(conn, initial_remote_path))
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSettin
         max_concurrent_transfers: transfer_limiter::clamp_concurrency(
             settings.max_concurrent_transfers,
         ),
+        default_conflict_policy: settings.default_conflict_policy,
     };
 
     let json = serde_json::to_string_pretty(&normalized)
@@ -73,21 +74,31 @@ mod tests {
             &AppSettings {
                 default_editor: Some("  code --reuse-window  ".into()),
                 max_concurrent_transfers: 8,
+                default_conflict_policy: crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent,
             },
         )
         .unwrap();
         assert_eq!(saved.default_editor.as_deref(), Some("code --reuse-window"));
         assert_eq!(saved.max_concurrent_transfers, 8);
+        assert_eq!(
+            saved.default_conflict_policy,
+            crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent
+        );
 
         let loaded = load_settings_from(&path).unwrap();
         assert_eq!(loaded.default_editor.as_deref(), Some("code --reuse-window"));
         assert_eq!(loaded.max_concurrent_transfers, 8);
+        assert_eq!(
+            loaded.default_conflict_policy,
+            crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent
+        );
 
         let clamped_low = save_settings_to(
             &path,
             &AppSettings {
                 default_editor: Some("   ".into()),
                 max_concurrent_transfers: 0,
+                default_conflict_policy: crate::transfer_control::ConflictPolicy::Ask,
             },
         )
         .unwrap();
@@ -102,6 +113,7 @@ mod tests {
             &AppSettings {
                 default_editor: None,
                 max_concurrent_transfers: 99,
+                default_conflict_policy: crate::transfer_control::ConflictPolicy::Skip,
             },
         )
         .unwrap();

@@ -15,6 +15,45 @@ use crate::transfer_limiter::ConcurrencyLimiter;
 
 const CHUNK_SIZE: usize = 64 * 1024;
 
+pub async fn stat_entry(sftp: &SftpSession, path: &str) -> Result<Option<FileEntry>, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let meta = match sftp.metadata(trimmed).await {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    let is_symlink = sftp
+        .symlink_metadata(trimmed)
+        .await
+        .map(|sm| sm.file_type().is_symlink())
+        .unwrap_or(false);
+    let is_dir = meta.is_dir();
+    let size = if is_dir { 0 } else { meta.size.unwrap_or(0) };
+    let modified_ms = meta.mtime.map(|s| u64::from(s) * 1000);
+    let permissions = meta
+        .permissions
+        .map(|mode| FilePermissions::from(mode).to_string());
+    let name = trimmed
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string();
+
+    Ok(Some(FileEntry {
+        name,
+        path: trimmed.to_string(),
+        is_dir,
+        is_symlink,
+        size,
+        modified_ms,
+        permissions,
+    }))
+}
+
 pub async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, AppError> {
     let target = if path.trim().is_empty() { "." } else { path };
     let read_dir = sftp
