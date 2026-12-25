@@ -61,8 +61,8 @@ Download the latest installer for your operating system from the **Releases** pa
 
 | Platform | Architecture | Installers |
 | --- | --- | --- |
-| **Linux** | x64 | `.deb`, `.rpm`, `.AppImage` |
-| **Windows** | x64 | `.msi`, `.exe` |
+| **Linux** | x64 & ARM64 (`aarch64`) | `.deb`, `.rpm`, `.AppImage` |
+| **Windows** | x64 (`msi`, `exe`) & ARM64 (`aarch64`, `exe`) | `.msi`, `.exe` |
 | **macOS** | Apple Silicon (`aarch64`) & Intel (`x86_64`) | `.dmg` |
 
 ## Getting Started (Build from Source)

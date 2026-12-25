@@ -13,6 +13,7 @@ import {
 import { pickEditorExecutable } from "../api/tauri";
 import {
   checkForUpdateWithStatus,
+  getCurrentAppVersion,
   type UpdateCheckStatus,
   type UpdateInfo,
 } from "../api/updater";
@@ -58,6 +59,7 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<{
     kind: UpdateCheckStatus;
     message: string;
@@ -72,6 +74,13 @@ export function SettingsModal({
     setSaving(false);
     setCheckingUpdate(false);
     setUpdateStatus(null);
+    let active = true;
+    getCurrentAppVersion().then((v) => {
+      if (active && v !== "0.0.0") setAppVersion(v);
+    });
+    return () => {
+      active = false;
+    };
   }, [isOpen, settings]);
 
   useEffect(() => {
@@ -101,7 +110,7 @@ export function SettingsModal({
     setCheckingUpdate(true);
     setUpdateStatus(null);
     try {
-      const result = await checkForUpdateWithStatus();
+      const result = await checkForUpdateWithStatus({ allowInDev: true });
       setUpdateStatus({ kind: result.status, message: result.message });
       if (result.status === "available" && result.update && onUpdateFound) {
         onUpdateFound(result.update);
@@ -273,6 +282,11 @@ export function SettingsModal({
                 <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                   Application Updates
                 </span>
+                {appVersion && (
+                  <span className="rounded-full bg-zinc-100 px-2 py-0.5 font-mono text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                    v{appVersion}
+                  </span>
+                )}
               </div>
               <button
                 type="button"

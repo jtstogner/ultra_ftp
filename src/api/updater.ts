@@ -1,5 +1,12 @@
+import { getVersion } from "@tauri-apps/api/app";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
+
+export const GITHUB_RELEASES_API =
+  "https://api.github.com/repos/jtstogner/ultra_ftp/releases/latest";
+export const GITHUB_RELEASES_PAGE =
+  "https://github.com/jtstogner/ultra_ftp/releases/latest";
 
 export type UpdateProgressPhase = "started" | "progress" | "finished";
 
@@ -16,6 +23,10 @@ export interface UpdateInfo {
   version: string;
   date: string | null;
   body: string | null;
+  /** True when signed Tauri updater artifacts are available for in-app install. */
+  canAutoInstall: boolean;
+  /** GitHub release URL for manual download fallback. */
+  releaseUrl: string | null;
   downloadAndInstall: (
     onProgress?: (progress: UpdateProgress) => void,
   ) => Promise<void>;
@@ -36,6 +47,13 @@ export interface UpdateCheckResult {
 export interface CheckForUpdateOptions {
   /** Allow running update checks in dev mode (default: false). */
   allowInDev?: boolean;
+}
+
+interface GitHubReleasePayload {
+  tag_name?: string;
+  published_at?: string | null;
+  body?: string | null;
+  html_url?: string | null;
 }
 
 function isTauriRuntime(): boolean {
@@ -68,24 +86,6 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-function isUpdaterUnavailableError(err: unknown): boolean {
-  const msg = errorMessage(err).toLowerCase();
-  return (
-    msg.includes("does not have any endpoints") ||
-    msg.includes("no endpoints") ||
-    msg.includes("missing pubkey") ||
-    msg.includes("public key") ||
-    msg.includes("pubkey") ||
-    msg.includes("updater is disabled") ||
-    msg.includes("plugin updater not found") ||
-    msg.includes("plugin:updater") ||
-    msg.includes("not allowed") ||
-    msg.includes("not implemented") ||
-    msg.includes("unconfigured") ||
-    msg.includes("decoding base64")
-  );
-}
-
 function clampFraction(downloadedBytes: number, totalBytes: number | null): number | null {
   if (totalBytes === null || totalBytes <= 0) {
     return null;
@@ -93,103 +93,127 @@ function clampFraction(downloadedBytes: number, totalBytes: number | null): numb
   return Math.min(1, Math.max(0, downloadedBytes / totalBytes));
 }
 
+function parseSemver(raw: string): { core: [number, number, number]; prerelease: string } {
+  const cleaned = raw.trim().replace(/^v/i, "").split("+")[0];
+  const dashIdx = cleaned.indexOf("-");
+  const corePart = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const prerelease = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : "";
+  const nums = corePart.split(".").map((part) => {
+    const parsed = Number.parseInt(part, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  });
+  return {
+    core: [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0],
+    prerelease,
+  };
+}
+
 /**
- * Checks for an available application update and returns a detailed status
- * object. Returns `status: "disabled"` cleanly in dev mode, outside Tauri, or
- * when no updater endpoint / signing key is configured.
+ * Compares two semver strings (leading `v`/`V` allowed).
+ * Returns > 0 if `a > b`, < 0 if `a < b`, 0 if equal.
  */
-export async function checkForUpdateWithStatus(
-  options: CheckForUpdateOptions = {},
-): Promise<UpdateCheckResult> {
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i] !== pb.core[i]) {
+      return pa.core[i] > pb.core[i] ? 1 : -1;
+    }
+  }
+  if (pa.prerelease === pb.prerelease) return 0;
+  // Final release is greater than any prerelease with the same core version.
+  if (!pa.prerelease) return 1;
+  if (!pb.prerelease) return -1;
+  return pa.prerelease.localeCompare(pb.prerelease, undefined, { numeric: true });
+}
+
+/**
+ * Returns the running Tauri application version (or `"0.0.0"` outside Tauri).
+ */
+export async function getCurrentAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {
-    return {
-      status: "disabled",
-      update: null,
-      message: "Updates are only available in the desktop application.",
-    };
+    return "0.0.0";
   }
-
-  if (isDevMode() && !options.allowInDev) {
-    return {
-      status: "disabled",
-      update: null,
-      message: "Update checks are disabled in development mode.",
-    };
-  }
-
   try {
-    const rawUpdate = await check();
-    if (!rawUpdate) {
+    return await getVersion();
+  } catch {
+    return "0.0.0";
+  }
+}
+
+/**
+ * Opens a GitHub release URL in the system default browser.
+ */
+export async function openReleaseUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await openUrl(url);
+    return;
+  }
+  if (typeof window !== "undefined") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+async function checkViaGitHubReleases(currentVersion: string): Promise<UpdateCheckResult> {
+  try {
+    const resp = await fetch(GITHUB_RELEASES_API, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+
+    if (resp.status === 404) {
       return {
         status: "up-to-date",
         update: null,
-        message: "UltraFTP is up to date.",
+        message: "No published releases found yet.",
       };
     }
 
-    const update: UpdateInfo = {
-      available: true,
-      version: rawUpdate.version,
-      date: rawUpdate.date ?? null,
-      body: rawUpdate.body ?? null,
-      downloadAndInstall: async (onProgress) => {
-        let downloadedBytes = 0;
-        let totalBytes: number | null = null;
+    if (!resp.ok) {
+      return {
+        status: "error",
+        update: null,
+        message: `GitHub release check failed (HTTP ${resp.status}).`,
+      };
+    }
 
-        await rawUpdate.downloadAndInstall((event: DownloadEvent) => {
-          switch (event.event) {
-            case "Started": {
-              const contentLength = event.data.contentLength;
-              totalBytes =
-                typeof contentLength === "number" && contentLength > 0
-                  ? contentLength
-                  : null;
-              downloadedBytes = 0;
-              onProgress?.({
-                phase: "started",
-                downloadedBytes,
-                totalBytes,
-                fraction: totalBytes !== null ? 0 : null,
-              });
-              break;
-            }
-            case "Progress": {
-              downloadedBytes += event.data.chunkLength;
-              onProgress?.({
-                phase: "progress",
-                downloadedBytes,
-                totalBytes,
-                fraction: clampFraction(downloadedBytes, totalBytes),
-              });
-              break;
-            }
-            case "Finished": {
-              onProgress?.({
-                phase: "finished",
-                downloadedBytes,
-                totalBytes,
-                fraction: 1,
-              });
-              break;
-            }
-          }
-        });
-      },
-    };
+    const data = (await resp.json()) as GitHubReleasePayload;
+    const tagName = (data.tag_name ?? "").trim();
+    if (!tagName) {
+      return {
+        status: "up-to-date",
+        update: null,
+        message: "No published releases found yet.",
+      };
+    }
+
+    const latestVersion = tagName.replace(/^v/i, "");
+    const releaseUrl = data.html_url || GITHUB_RELEASES_PAGE;
+
+    if (compareSemver(latestVersion, currentVersion) > 0) {
+      const update: UpdateInfo = {
+        available: true,
+        version: latestVersion,
+        date: data.published_at ?? null,
+        body: data.body ?? null,
+        canAutoInstall: false,
+        releaseUrl,
+        downloadAndInstall: async () => {
+          await openReleaseUrl(releaseUrl);
+        },
+      };
+      return {
+        status: "available",
+        update,
+        message: `Update v${latestVersion} is available.`,
+      };
+    }
 
     return {
-      status: "available",
-      update,
-      message: `Update v${rawUpdate.version} is available.`,
+      status: "up-to-date",
+      update: null,
+      message: `UltraFTP v${currentVersion} is up to date (latest: v${latestVersion}).`,
     };
   } catch (err) {
-    if (isUpdaterUnavailableError(err)) {
-      return {
-        status: "disabled",
-        update: null,
-        message: "Updater endpoint or signing key is not configured.",
-      };
-    }
     return {
       status: "error",
       update: null,
@@ -200,8 +224,105 @@ export async function checkForUpdateWithStatus(
 
 /**
  * Checks for an available application update.
- * Gracefully returns `null` when up to date, running in dev mode, or when no
- * updater endpoint / signing key is configured.
+ * Tries the signed Tauri updater endpoint (`latest.json`) first in production
+ * desktop builds, then falls back cleanly to the public GitHub Releases API
+ * when signed updater artifacts or keys are not configured yet.
+ */
+export async function checkForUpdateWithStatus(
+  options: CheckForUpdateOptions = {},
+): Promise<UpdateCheckResult> {
+  if (isDevMode() && !options.allowInDev) {
+    return {
+      status: "disabled",
+      update: null,
+      message: "Update checks are disabled in development mode.",
+    };
+  }
+
+  const currentVersion = await getCurrentAppVersion();
+
+  // Tier 1: Signed Tauri updater (supports in-app download + restart).
+  if (isTauriRuntime() && !isDevMode()) {
+    try {
+      const rawUpdate = await check();
+      if (!rawUpdate) {
+        return {
+          status: "up-to-date",
+          update: null,
+          message: `UltraFTP v${currentVersion} is up to date.`,
+        };
+      }
+
+      const update: UpdateInfo = {
+        available: true,
+        version: rawUpdate.version,
+        date: rawUpdate.date ?? null,
+        body: rawUpdate.body ?? null,
+        canAutoInstall: true,
+        releaseUrl: GITHUB_RELEASES_PAGE,
+        downloadAndInstall: async (onProgress) => {
+          let downloadedBytes = 0;
+          let totalBytes: number | null = null;
+
+          await rawUpdate.downloadAndInstall((event: DownloadEvent) => {
+            switch (event.event) {
+              case "Started": {
+                const contentLength = event.data.contentLength;
+                totalBytes =
+                  typeof contentLength === "number" && contentLength > 0
+                    ? contentLength
+                    : null;
+                downloadedBytes = 0;
+                onProgress?.({
+                  phase: "started",
+                  downloadedBytes,
+                  totalBytes,
+                  fraction: totalBytes !== null ? 0 : null,
+                });
+                break;
+              }
+              case "Progress": {
+                downloadedBytes += event.data.chunkLength;
+                onProgress?.({
+                  phase: "progress",
+                  downloadedBytes,
+                  totalBytes,
+                  fraction: clampFraction(downloadedBytes, totalBytes),
+                });
+                break;
+              }
+              case "Finished": {
+                onProgress?.({
+                  phase: "finished",
+                  downloadedBytes,
+                  totalBytes,
+                  fraction: 1,
+                });
+                break;
+              }
+            }
+          });
+        },
+      };
+
+      return {
+        status: "available",
+        update,
+        message: `Update v${rawUpdate.version} is available.`,
+      };
+    } catch {
+      // Signed latest.json unavailable (e.g. unsigned release / placeholder pubkey).
+      // Fall through to the public GitHub Releases API.
+    }
+  }
+
+  // Tier 2: Public GitHub Releases API fallback (opens release page in browser).
+  return checkViaGitHubReleases(currentVersion);
+}
+
+/**
+ * Checks for an available application update.
+ * Gracefully returns `null` when up to date, disabled in dev, or on error.
  */
 export async function checkForUpdate(
   options: CheckForUpdateOptions = {},

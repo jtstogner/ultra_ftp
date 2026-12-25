@@ -5,10 +5,13 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  ExternalLink,
   Loader2,
   X,
 } from "lucide-react";
 import {
+  GITHUB_RELEASES_PAGE,
+  openReleaseUrl,
   relaunchApp,
   type UpdateInfo,
   type UpdateProgress,
@@ -84,6 +87,17 @@ export const UpdateBanner = memo(function UpdateBanner({
   async function handleInstall(): Promise<void> {
     if (isBusy) return;
     setError(null);
+
+    if (!update.canAutoInstall) {
+      try {
+        await openReleaseUrl(update.releaseUrl || GITHUB_RELEASES_PAGE);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        setPhase("error");
+      }
+      return;
+    }
+
     setPhase("downloading");
     setProgress({
       phase: "started",
@@ -218,10 +232,16 @@ export const UpdateBanner = memo(function UpdateBanner({
           >
             {isBusy ? (
               <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
+            ) : update.canAutoInstall ? (
               <Download className="h-3 w-3" />
+            ) : (
+              <ExternalLink className="h-3 w-3" />
             )}
-            {phase === "error" ? "Retry Install & Restart" : "Install & Restart"}
+            {update.canAutoInstall
+              ? phase === "error"
+                ? "Retry Install & Restart"
+                : "Install & Restart"
+              : "Download Release"}
           </button>
 
           <button
