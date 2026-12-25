@@ -28,3 +28,10 @@ zeroize = "1"
 keyring = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gdk = "0.19"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = "3"

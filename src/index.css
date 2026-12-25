@@ -17,6 +17,12 @@ body,
     sans-serif;
 }
 
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* Adaptive scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

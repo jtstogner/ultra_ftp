@@ -39,12 +39,14 @@ import {
   onRemoteEditChanged,
   onTransferProgress,
   openRemoteFileForEdit,
+  readClipboardText,
   renameLocalEntry,
   renameRemoteEntry,
   saveProfile,
   saveRemoteEdit,
   saveSettings,
   transferFile,
+  writeClipboardText,
 } from "./api/tauri";
 import { ConnectionBar } from "./components/ConnectionBar";
 import { ConnectionManager } from "./components/ConnectionManager";
@@ -119,6 +121,8 @@ function isEditableElement(
 function replaceInputSelection(
   el: HTMLInputElement | HTMLTextAreaElement,
   replacement: string,
+  selStart?: number,
+  selEnd?: number,
 ) {
   const proto =
     el instanceof HTMLTextAreaElement
@@ -126,8 +130,11 @@ function replaceInputSelection(
       : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
 
-  const start = el.selectionStart ?? el.value.length;
-  const end = el.selectionEnd ?? el.value.length;
+  const len = el.value.length;
+  const rawStart = selStart ?? el.selectionStart ?? len;
+  const rawEnd = selEnd ?? el.selectionEnd ?? rawStart;
+  const start = Math.max(0, Math.min(len, rawStart));
+  const end = Math.max(start, Math.min(len, rawEnd));
   const nextValue = el.value.slice(0, start) + replacement + el.value.slice(end);
 
   if (setter) {
@@ -301,7 +308,7 @@ export default function App() {
   );
 
   const copyText = useCallback((text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
+    writeClipboardText(text).catch(() => {});
   }, []);
 
   const loadLocal = useCallback(async (path: string) => {
@@ -405,8 +412,9 @@ export default function App() {
 
       if (isEditableElement(e.target)) {
         const el = e.target;
-        const start = el.selectionStart ?? 0;
-        const end = el.selectionEnd ?? 0;
+        const wasFocused = document.activeElement === el;
+        const start = wasFocused ? (el.selectionStart ?? el.value.length) : el.value.length;
+        const end = wasFocused ? (el.selectionEnd ?? el.value.length) : el.value.length;
         const hasSelection = end > start;
         const isPassword = el instanceof HTMLInputElement && el.type === "password";
         const mod = isMacOS() ? "⌘" : "Ctrl+";
@@ -421,8 +429,8 @@ export default function App() {
             onSelect: () => {
               const selected = el.value.slice(start, end);
               copyText(selected);
-              replaceInputSelection(el, "");
               el.focus();
+              replaceInputSelection(el, "", start, end);
             },
           },
           {
@@ -443,11 +451,12 @@ export default function App() {
             shortcut: `${mod}V`,
             disabled: el.readOnly,
             onSelect: () => {
-              navigator.clipboard
-                ?.readText()
+              readClipboardText()
                 .then((text) => {
-                  replaceInputSelection(el, text);
-                  el.focus();
+                  if (text.length > 0) {
+                    el.focus();
+                    replaceInputSelection(el, text, start, end);
+                  }
                 })
                 .catch(() => {});
             },

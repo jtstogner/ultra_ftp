@@ -202,3 +202,22 @@ export function onNativeDragDrop(
     handler(event.payload);
   });
 }
+
+export async function readClipboardText(): Promise<string> {
+  try {
+    return await invoke<string>("read_clipboard_text");
+  } catch {
+    if (navigator.clipboard?.readText) {
+      return await navigator.clipboard.readText();
+    }
+    return "";
+  }
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  try {
+    await invoke<void>("write_clipboard_text", { text });
+  } catch {
+    await navigator.clipboard?.writeText(text);
+  }
+}

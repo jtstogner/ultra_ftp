@@ -68,6 +68,8 @@ pub fn run() {
             commands::save_remote_edit,
             commands::close_remote_edit,
             commands::list_remote_edits,
+            commands::read_clipboard_text,
+            commands::write_clipboard_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running UltraFTP application");

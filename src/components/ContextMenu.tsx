@@ -131,6 +131,7 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
             type="button"
             role="menuitem"
             disabled={item.disabled}
+            onMouseDown={(e) => e.preventDefault()}
             onMouseEnter={() => {
               if (!item.disabled) setActiveIndex(idx);
             }}

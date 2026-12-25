@@ -1823,6 +1823,85 @@ pub async fn list_remote_edits(
     Ok(edits.values().map(|e| e.session.clone()).collect())
 }
 
+#[tauri::command]
+pub async fn read_clipboard_text(app: AppHandle) -> Result<String, AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+            let text = clipboard
+                .wait_for_text()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let _ = tx.send(text);
+        })
+        .map_err(|e| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        return rx.await.map_err(|_| {
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "Clipboard read task was cancelled",
+            ))
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(|| {
+            let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+                AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            })?;
+            match clipboard.get_text() {
+                Ok(text) => Ok(text),
+                Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+                Err(e) => Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e.to_string(),
+                ))),
+            }
+        })
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?
+    }
+}
+
+#[tauri::command]
+pub async fn write_clipboard_text(text: String, app: AppHandle) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+            clipboard.set_text(&text);
+            clipboard.store();
+            let _ = tx.send(());
+        })
+        .map_err(|e| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        return rx.await.map_err(|_| {
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "Clipboard write task was cancelled",
+            ))
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || {
+            let mut clipboard = arboard::Clipboard::new().map_err(|e| {
+                AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            })?;
+            clipboard.set_text(text).map_err(|e| {
+                AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            })
+        })
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
