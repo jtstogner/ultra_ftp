@@ -396,6 +396,7 @@ export default function App() {
   const [permissionsTarget, setPermissionsTarget] = useState<FileEntry | null>(null);
   const [previewState, setPreviewState] = useState<PreviewState | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [autoInstallUpdate, setAutoInstallUpdate] = useState(false);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? null,
@@ -2568,7 +2569,11 @@ export default function App() {
       {availableUpdate && (
         <UpdateBanner
           update={availableUpdate}
-          onDismiss={() => setAvailableUpdate(null)}
+          autoStartInstall={autoInstallUpdate}
+          onDismiss={() => {
+            setAutoInstallUpdate(false);
+            setAvailableUpdate(null);
+          }}
         />
       )}
 
@@ -2808,7 +2813,15 @@ export default function App() {
         settings={settings}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
-        onUpdateFound={(update) => setAvailableUpdate(update)}
+        onUpdateFound={(update) => {
+          setAutoInstallUpdate(false);
+          setAvailableUpdate(update);
+        }}
+        onInstallUpdate={(update) => {
+          setAvailableUpdate(update);
+          setAutoInstallUpdate(true);
+          setSettingsOpen(false);
+        }}
       />
 
       <HostKeyDialog

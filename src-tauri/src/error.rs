@@ -26,6 +26,8 @@ pub enum AppError {
     Cancelled,
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+    #[error("Update error: {0}")]
+    Update(String),
 }
 
 impl AppError {

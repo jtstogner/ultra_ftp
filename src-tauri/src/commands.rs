@@ -2456,6 +2456,20 @@ pub async fn write_clipboard_text(text: String, app: AppHandle) -> Result<(), Ap
     }
 }
 
+#[tauri::command]
+pub async fn check_github_release_update(
+) -> Result<Option<crate::updater::GitHubReleaseInfo>, AppError> {
+    crate::updater::check_github_release_update().await
+}
+
+#[tauri::command]
+pub async fn install_github_release_update(
+    asset: crate::updater::GitHubReleaseAssetInfo,
+    app: AppHandle,
+) -> Result<crate::updater::InstallUpdateOutcome, AppError> {
+    crate::updater::install_github_release_update(asset, app).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

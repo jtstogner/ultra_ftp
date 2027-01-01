@@ -1,7 +1,8 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
@@ -20,11 +21,19 @@ import {
 export interface UpdateBannerProps {
   update: UpdateInfo;
   onDismiss: () => void;
+  /** When true, immediately starts download & install once for this update. */
+  autoStartInstall?: boolean;
   /** Optional override for install+relaunch (defaults to update.downloadAndInstall + relaunchApp). */
   onInstall?: () => Promise<void>;
 }
 
-type InstallPhase = "idle" | "downloading" | "installing" | "restarting" | "error";
+type InstallPhase =
+  | "idle"
+  | "downloading"
+  | "installing"
+  | "restarting"
+  | "opened"
+  | "error";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -52,41 +61,33 @@ function formatReleaseDate(raw: string | null): string | null {
 export const UpdateBanner = memo(function UpdateBanner({
   update,
   onDismiss,
+  autoStartInstall = false,
   onInstall,
 }: UpdateBannerProps) {
   const [phase, setPhase] = useState<InstallPhase>("idle");
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
+
+  const autoStartedVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
     setPhase("idle");
     setProgress(null);
+    setStatusMessage(null);
     setError(null);
     setNotesExpanded(false);
+    autoStartedVersionRef.current = null;
   }, [update.version]);
-
-  if (!update.available) {
-    return null;
-  }
 
   const isBusy =
     phase === "downloading" || phase === "installing" || phase === "restarting";
-  const releaseDate = formatReleaseDate(update.date);
-  const trimmedNotes = update.body?.trim() ?? "";
-  const notesPreview =
-    trimmedNotes.length > 180
-      ? `${trimmedNotes.slice(0, 177).trimEnd()}…`
-      : trimmedNotes;
 
-  const fraction = progress?.fraction ?? null;
-  const clampedFraction =
-    fraction !== null ? Math.min(1, Math.max(0, fraction)) : null;
-  const pct = clampedFraction !== null ? Math.round(clampedFraction * 100) : null;
-
-  async function handleInstall(): Promise<void> {
+  const handleInstall = useCallback(async (): Promise<void> => {
     if (isBusy) return;
     setError(null);
+    setStatusMessage(null);
 
     if (!update.canAutoInstall) {
       try {
@@ -114,22 +115,62 @@ export const UpdateBanner = memo(function UpdateBanner({
         return;
       }
 
-      await update.downloadAndInstall((next) => {
+      const result = await update.downloadAndInstall((next) => {
         setProgress(next);
-        if (next.phase === "finished") {
+        if (next.phase === "restarting") {
+          setPhase("restarting");
+        } else if (next.phase === "installing" || next.phase === "finished") {
           setPhase("installing");
         } else {
           setPhase("downloading");
         }
       });
 
-      setPhase("restarting");
-      await relaunchApp();
+      if (result.relaunching) {
+        // Native updater already spawned the updated app and scheduled exit.
+        setPhase("restarting");
+        if (result.message) setStatusMessage(result.message);
+      } else if (result.launchedExternal) {
+        setPhase("opened");
+        setStatusMessage(result.message || "Installer opened.");
+      } else {
+        setPhase("restarting");
+        await relaunchApp();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setPhase("error");
     }
+  }, [isBusy, onInstall, update]);
+
+  useEffect(() => {
+    if (
+      autoStartInstall &&
+      update.available &&
+      update.canAutoInstall &&
+      phase === "idle" &&
+      autoStartedVersionRef.current !== update.version
+    ) {
+      autoStartedVersionRef.current = update.version;
+      void handleInstall();
+    }
+  }, [autoStartInstall, update.available, update.canAutoInstall, update.version, phase, handleInstall]);
+
+  if (!update.available) {
+    return null;
   }
+
+  const releaseDate = formatReleaseDate(update.date);
+  const trimmedNotes = update.body?.trim() ?? "";
+  const notesPreview =
+    trimmedNotes.length > 180
+      ? `${trimmedNotes.slice(0, 177).trimEnd()}…`
+      : trimmedNotes;
+
+  const fraction = progress?.fraction ?? null;
+  const clampedFraction =
+    fraction !== null ? Math.min(1, Math.max(0, fraction)) : null;
+  const pct = clampedFraction !== null ? Math.round(clampedFraction * 100) : null;
 
   return (
     <div
@@ -141,6 +182,8 @@ export const UpdateBanner = memo(function UpdateBanner({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           {phase === "error" ? (
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+          ) : phase === "opened" ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
           ) : isBusy ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
           ) : (
@@ -155,7 +198,7 @@ export const UpdateBanner = memo(function UpdateBanner({
             is available
           </span>
 
-          {releaseDate && !isBusy && (
+          {releaseDate && !isBusy && phase !== "opened" && (
             <span className="hidden shrink-0 text-[11px] text-zinc-500 sm:inline dark:text-zinc-400">
               ({releaseDate})
             </span>
@@ -176,6 +219,12 @@ export const UpdateBanner = memo(function UpdateBanner({
                 <ChevronDown className="h-3 w-3" />
               )}
             </button>
+          )}
+
+          {phase === "opened" && statusMessage && (
+            <span className="min-w-0 truncate text-[11px] text-emerald-700 dark:text-emerald-300">
+              {statusMessage}
+            </span>
           )}
 
           {phase === "error" && error && (
@@ -226,9 +275,9 @@ export const UpdateBanner = memo(function UpdateBanner({
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={handleInstall}
+            onClick={() => void handleInstall()}
             disabled={isBusy}
-            className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-zinc-950"
+            className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-sky-500 dark:text-zinc-950 dark:hover:bg-sky-400"
           >
             {isBusy ? (
               <Loader2 className="h-3 w-3 animate-spin" />
@@ -239,8 +288,10 @@ export const UpdateBanner = memo(function UpdateBanner({
             )}
             {update.canAutoInstall
               ? phase === "error"
-                ? "Retry Install & Restart"
-                : "Install & Restart"
+                ? "Retry Download & Install"
+                : phase === "opened"
+                  ? "Open Installer Again"
+                  : "Download & Install"
               : "Download Release"}
           </button>
 

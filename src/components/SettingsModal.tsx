@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Download,
   FileCode2,
   FolderOpen,
   Layers,
@@ -25,6 +26,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<AppSettings>;
   onUpdateFound?: (update: UpdateInfo) => void;
+  onInstallUpdate?: (update: UpdateInfo) => void;
 }
 
 const CONFLICT_POLICY_OPTIONS: { value: ConflictPolicy; label: string }[] = [
@@ -52,6 +54,7 @@ export function SettingsModal({
   onClose,
   onSave,
   onUpdateFound,
+  onInstallUpdate,
 }: SettingsModalProps) {
   const [editor, setEditor] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(4);
@@ -60,6 +63,7 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [foundUpdate, setFoundUpdate] = useState<UpdateInfo | null>(null);
   const [updateStatus, setUpdateStatus] = useState<{
     kind: UpdateCheckStatus;
     message: string;
@@ -73,6 +77,7 @@ export function SettingsModal({
     setError(null);
     setSaving(false);
     setCheckingUpdate(false);
+    setFoundUpdate(null);
     setUpdateStatus(null);
     let active = true;
     getCurrentAppVersion().then((v) => {
@@ -108,12 +113,14 @@ export function SettingsModal({
 
   async function handleCheckUpdates() {
     setCheckingUpdate(true);
+    setFoundUpdate(null);
     setUpdateStatus(null);
     try {
       const result = await checkForUpdateWithStatus({ allowInDev: true });
       setUpdateStatus({ kind: result.status, message: result.message });
-      if (result.status === "available" && result.update && onUpdateFound) {
-        onUpdateFound(result.update);
+      if (result.status === "available" && result.update) {
+        setFoundUpdate(result.update);
+        onUpdateFound?.(result.update);
       }
     } catch (err) {
       setUpdateStatus({
@@ -303,19 +310,33 @@ export function SettingsModal({
               </button>
             </div>
             {updateStatus && (
-              <p
-                className={`text-[11px] ${
-                  updateStatus.kind === "available"
-                    ? "font-medium text-blue-600 dark:text-blue-400"
-                    : updateStatus.kind === "up-to-date"
-                      ? "text-emerald-600 dark:text-emerald-400"
-                      : updateStatus.kind === "error"
-                        ? "text-rose-600 dark:text-rose-400"
-                        : "text-zinc-500 dark:text-zinc-400"
-                }`}
-              >
-                {updateStatus.message}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p
+                  className={`text-[11px] ${
+                    updateStatus.kind === "available"
+                      ? "font-medium text-blue-600 dark:text-blue-400"
+                      : updateStatus.kind === "up-to-date"
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : updateStatus.kind === "error"
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-zinc-500 dark:text-zinc-400"
+                  }`}
+                >
+                  {updateStatus.message}
+                </p>
+                {foundUpdate && onInstallUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => onInstallUpdate(foundUpdate)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md bg-blue-600 px-2.5 text-[11px] font-medium text-white transition hover:bg-blue-500"
+                  >
+                    <Download className="h-3 w-3" />
+                    {foundUpdate.canAutoInstall
+                      ? "Download & Install"
+                      : "Download Release"}
+                  </button>
+                )}
+              </div>
             )}
           </div>
 

@@ -9,6 +9,7 @@ mod ssh;
 mod state;
 mod transfer_control;
 mod transfer_limiter;
+mod updater;
 mod vault;
 
 use state::AppState;
@@ -266,6 +267,8 @@ pub fn run() {
             commands::list_remote_edits,
             commands::read_clipboard_text,
             commands::write_clipboard_text,
+            commands::check_github_release_update,
+            commands::install_github_release_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running UltraFTP application");

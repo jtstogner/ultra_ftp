@@ -1,4 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
@@ -8,7 +10,12 @@ export const GITHUB_RELEASES_API =
 export const GITHUB_RELEASES_PAGE =
   "https://github.com/jtstogner/ultra_ftp/releases/latest";
 
-export type UpdateProgressPhase = "started" | "progress" | "finished";
+export type UpdateProgressPhase =
+  | "started"
+  | "progress"
+  | "finished"
+  | "installing"
+  | "restarting";
 
 export interface UpdateProgress {
   phase: UpdateProgressPhase;
@@ -18,18 +25,26 @@ export interface UpdateProgress {
   fraction: number | null;
 }
 
+export interface UpdateInstallResult {
+  /** True when the native updater spawned the new binary and is exiting this process. */
+  relaunching: boolean;
+  /** True when an external installer (e.g. DMG or GUI package manager) was opened instead. */
+  launchedExternal: boolean;
+  message?: string;
+}
+
 export interface UpdateInfo {
   available: boolean;
   version: string;
   date: string | null;
   body: string | null;
-  /** True when signed Tauri updater artifacts are available for in-app install. */
+  /** True when in-app download + install is supported for this update. */
   canAutoInstall: boolean;
   /** GitHub release URL for manual download fallback. */
   releaseUrl: string | null;
   downloadAndInstall: (
     onProgress?: (progress: UpdateProgress) => void,
-  ) => Promise<void>;
+  ) => Promise<UpdateInstallResult>;
 }
 
 export type UpdateCheckStatus =
@@ -54,6 +69,22 @@ interface GitHubReleasePayload {
   published_at?: string | null;
   body?: string | null;
   html_url?: string | null;
+}
+
+interface GitHubReleaseAssetInfo {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  sha256: string | null;
+  installKind: string;
+}
+
+interface GitHubReleaseInfo {
+  version: string;
+  date: string | null;
+  body: string | null;
+  releaseUrl: string;
+  asset: GitHubReleaseAssetInfo | null;
 }
 
 function isTauriRuntime(): boolean {
@@ -155,6 +186,86 @@ export async function openReleaseUrl(url: string): Promise<void> {
 }
 
 async function checkViaGitHubReleases(currentVersion: string): Promise<UpdateCheckResult> {
+  // Desktop runtime: use native Rust downloader/installer with SHA-256 verification.
+  if (isTauriRuntime()) {
+    try {
+      const release = await invoke<GitHubReleaseInfo | null>("check_github_release_update");
+      if (!release) {
+        return {
+          status: "up-to-date",
+          update: null,
+          message: "No published releases found yet.",
+        };
+      }
+
+      if (compareSemver(release.version, currentVersion) <= 0) {
+        return {
+          status: "up-to-date",
+          update: null,
+          message: `UltraFTP v${currentVersion} is up to date (latest: v${release.version}).`,
+        };
+      }
+
+      const releaseUrl = release.releaseUrl || GITHUB_RELEASES_PAGE;
+      const asset = release.asset;
+
+      if (asset) {
+        const update: UpdateInfo = {
+          available: true,
+          version: release.version,
+          date: release.date ?? null,
+          body: release.body ?? null,
+          canAutoInstall: true,
+          releaseUrl,
+          downloadAndInstall: async (onProgress) => {
+            const unlisten = await listen<UpdateProgress>("update://progress", (event) => {
+              onProgress?.(event.payload);
+            });
+            try {
+              const outcome = await invoke<UpdateInstallResult>(
+                "install_github_release_update",
+                { asset },
+              );
+              return outcome;
+            } finally {
+              unlisten();
+            }
+          },
+        };
+        return {
+          status: "available",
+          update,
+          message: `Update v${release.version} is available.`,
+        };
+      }
+
+      const update: UpdateInfo = {
+        available: true,
+        version: release.version,
+        date: release.date ?? null,
+        body: release.body ?? null,
+        canAutoInstall: false,
+        releaseUrl,
+        downloadAndInstall: async () => {
+          await openReleaseUrl(releaseUrl);
+          return { relaunching: false, launchedExternal: true };
+        },
+      };
+      return {
+        status: "available",
+        update,
+        message: `Update v${release.version} is available.`,
+      };
+    } catch (err) {
+      return {
+        status: "error",
+        update: null,
+        message: errorMessage(err),
+      };
+    }
+  }
+
+  // Non-Tauri browser fallback (dev previews / screenshots).
   try {
     const resp = await fetch(GITHUB_RELEASES_API, {
       headers: { Accept: "application/vnd.github+json" },
@@ -199,6 +310,7 @@ async function checkViaGitHubReleases(currentVersion: string): Promise<UpdateChe
         releaseUrl,
         downloadAndInstall: async () => {
           await openReleaseUrl(releaseUrl);
+          return { relaunching: false, launchedExternal: true };
         },
       };
       return {
@@ -225,8 +337,8 @@ async function checkViaGitHubReleases(currentVersion: string): Promise<UpdateChe
 /**
  * Checks for an available application update.
  * Tries the signed Tauri updater endpoint (`latest.json`) first in production
- * desktop builds, then falls back cleanly to the public GitHub Releases API
- * when signed updater artifacts or keys are not configured yet.
+ * desktop builds, then falls back cleanly to downloading and installing the
+ * matching release asset directly from GitHub Releases (with SHA-256 verification).
  */
 export async function checkForUpdateWithStatus(
   options: CheckForUpdateOptions = {},
@@ -302,6 +414,8 @@ export async function checkForUpdateWithStatus(
               }
             }
           });
+
+          return { relaunching: false, launchedExternal: false };
         },
       };
 
@@ -312,11 +426,11 @@ export async function checkForUpdateWithStatus(
       };
     } catch {
       // Signed latest.json unavailable (e.g. unsigned release / placeholder pubkey).
-      // Fall through to the public GitHub Releases API.
+      // Fall through to native GitHub Releases download & install.
     }
   }
 
-  // Tier 2: Public GitHub Releases API fallback (opens release page in browser).
+  // Tier 2: GitHub Releases API (native download + SHA-256 verify + install + relaunch).
   return checkViaGitHubReleases(currentVersion);
 }
 
