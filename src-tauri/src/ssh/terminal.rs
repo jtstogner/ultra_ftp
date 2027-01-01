@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use russh::client;
@@ -15,11 +15,23 @@ use crate::error::AppError;
 use crate::ssh::scp::shell_quote;
 use crate::ssh::{ActiveConnection, ChannelLease};
 
+const MAX_SCROLLBACK_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalDataEvent {
     pub terminal_id: String,
+    pub seq: u64,
     pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSnapshot {
+    pub terminal_id: String,
+    pub data: String,
+    pub last_seq: u64,
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,9 +40,30 @@ pub struct TerminalClosedEvent {
     pub terminal_id: String,
 }
 
+#[derive(Default)]
+struct TerminalScrollback {
+    buf: Vec<u8>,
+    last_seq: u64,
+}
+
+fn append_scrollback(sb: &mut TerminalScrollback, text: &str, max_bytes: usize) -> u64 {
+    sb.last_seq = sb.last_seq.saturating_add(1);
+    sb.buf.extend_from_slice(text.as_bytes());
+    if sb.buf.len() > max_bytes {
+        let mut cut = sb.buf.len() - max_bytes;
+        // Advance past any UTF-8 continuation bytes so buf stays valid UTF-8.
+        while cut < sb.buf.len() && (sb.buf[cut] & 0b1100_0000) == 0b1000_0000 {
+            cut += 1;
+        }
+        sb.buf.drain(..cut);
+    }
+    sb.last_seq
+}
+
 struct TerminalSession {
     session_id: String,
     writer: Arc<ChannelWriteHalf<client::Msg>>,
+    scrollback: Arc<StdMutex<TerminalScrollback>>,
     closed: Arc<AtomicBool>,
     reader_task: JoinHandle<()>,
 }
@@ -134,10 +167,11 @@ impl TerminalManager {
 
         let terminal_id = Uuid::new_v4().to_string();
         let closed = Arc::new(AtomicBool::new(false));
+        let scrollback = Arc::new(StdMutex::new(TerminalScrollback::default()));
 
-        let sessions_clone = Arc::clone(&self.sessions);
         let tid_clone = terminal_id.clone();
         let closed_clone = Arc::clone(&closed);
+        let scrollback_clone = Arc::clone(&scrollback);
         let app_clone = app.clone();
 
         let reader_task = tokio::spawn(async move {
@@ -149,10 +183,17 @@ impl TerminalManager {
                     ChannelMsg::Data { data } => {
                         let text = decode_utf8_chunk(&mut pending, &data);
                         if !text.is_empty() {
+                            let seq = {
+                                let mut sb = scrollback_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                append_scrollback(&mut sb, &text, MAX_SCROLLBACK_BYTES)
+                            };
                             let _ = app_clone.emit(
                                 "terminal://data",
                                 TerminalDataEvent {
                                     terminal_id: tid_clone.clone(),
+                                    seq,
                                     data: text,
                                 },
                             );
@@ -161,10 +202,17 @@ impl TerminalManager {
                     ChannelMsg::ExtendedData { data, ext: 1 } => {
                         let text = decode_utf8_chunk(&mut pending, &data);
                         if !text.is_empty() {
+                            let seq = {
+                                let mut sb = scrollback_clone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                append_scrollback(&mut sb, &text, MAX_SCROLLBACK_BYTES)
+                            };
                             let _ = app_clone.emit(
                                 "terminal://data",
                                 TerminalDataEvent {
                                     terminal_id: tid_clone.clone(),
+                                    seq,
                                     data: text,
                                 },
                             );
@@ -177,18 +225,20 @@ impl TerminalManager {
 
             if !pending.is_empty() {
                 let tail = String::from_utf8_lossy(&pending).into_owned();
+                let seq = {
+                    let mut sb = scrollback_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    append_scrollback(&mut sb, &tail, MAX_SCROLLBACK_BYTES)
+                };
                 let _ = app_clone.emit(
                     "terminal://data",
                     TerminalDataEvent {
                         terminal_id: tid_clone.clone(),
+                        seq,
                         data: tail,
                     },
                 );
-            }
-
-            {
-                let mut map = sessions_clone.lock().await;
-                map.remove(&tid_clone);
             }
 
             emit_closed_once(&app_clone, &tid_clone, &closed_clone);
@@ -197,6 +247,7 @@ impl TerminalManager {
         let session = TerminalSession {
             session_id: conn.session_id.clone(),
             writer,
+            scrollback,
             closed,
             reader_task,
         };
@@ -206,12 +257,42 @@ impl TerminalManager {
         Ok(terminal_id)
     }
 
+    pub async fn get_terminal_snapshot(&self, terminal_id: &str) -> Result<TerminalSnapshot, AppError> {
+        let (scrollback, closed) = {
+            let map = self.sessions.lock().await;
+            let session = map.get(terminal_id).ok_or_else(|| {
+                AppError::Ssh(format!("Terminal session '{terminal_id}' not found"))
+            })?;
+            (
+                Arc::clone(&session.scrollback),
+                session.closed.load(Ordering::Acquire),
+            )
+        };
+
+        let (data, last_seq) = {
+            let sb = scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            (String::from_utf8_lossy(&sb.buf).into_owned(), sb.last_seq)
+        };
+
+        Ok(TerminalSnapshot {
+            terminal_id: terminal_id.to_string(),
+            data,
+            last_seq,
+            closed,
+        })
+    }
+
     pub async fn write_terminal(&self, terminal_id: &str, data: &str) -> Result<(), AppError> {
         let writer = {
             let map = self.sessions.lock().await;
-            map.get(terminal_id).map(|s| Arc::clone(&s.writer))
-        }
-        .ok_or_else(|| AppError::Ssh(format!("Terminal session '{terminal_id}' not found")))?;
+            let session = map.get(terminal_id).ok_or_else(|| {
+                AppError::Ssh(format!("Terminal session '{terminal_id}' not found"))
+            })?;
+            if session.closed.load(Ordering::Acquire) {
+                return Err(AppError::Ssh("Terminal session is closed".into()));
+            }
+            Arc::clone(&session.writer)
+        };
 
         writer
             .data_bytes(data.as_bytes().to_vec())
@@ -228,9 +309,14 @@ impl TerminalManager {
         let (cols, rows) = clamp_dimensions(cols, rows);
         let writer = {
             let map = self.sessions.lock().await;
-            map.get(terminal_id).map(|s| Arc::clone(&s.writer))
-        }
-        .ok_or_else(|| AppError::Ssh(format!("Terminal session '{terminal_id}' not found")))?;
+            let session = map.get(terminal_id).ok_or_else(|| {
+                AppError::Ssh(format!("Terminal session '{terminal_id}' not found"))
+            })?;
+            if session.closed.load(Ordering::Acquire) {
+                return Err(AppError::Ssh("Terminal session is closed".into()));
+            }
+            Arc::clone(&session.writer)
+        };
 
         writer
             .window_change(cols, rows, 0, 0)
@@ -311,5 +397,33 @@ mod tests {
         assert_eq!(clamp_dimensions(1, 1), (2, 2));
         assert_eq!(clamp_dimensions(5000, 9999), (1000, 500));
         assert_eq!(clamp_dimensions(120, 40), (120, 40));
+    }
+
+    #[test]
+    fn append_scrollback_increments_seq_and_truncates_on_utf8_boundary() {
+        let mut sb = TerminalScrollback::default();
+        assert_eq!(append_scrollback(&mut sb, "ab", 6), 1);
+        assert_eq!(append_scrollback(&mut sb, "🚀", 6), 2); // 4 bytes -> "ab🚀" (6 bytes)
+        assert_eq!(std::str::from_utf8(&sb.buf).unwrap(), "ab🚀");
+
+        // Exact boundary keeps the whole emoji ("🚀cd" = 6 bytes).
+        assert_eq!(append_scrollback(&mut sb, "cd", 6), 3);
+        assert_eq!(std::str::from_utf8(&sb.buf).unwrap(), "🚀cd");
+
+        // Mid-emoji cut (6 - 5 = 1, inside the 4-byte emoji) advances past continuation bytes.
+        assert_eq!(append_scrollback(&mut sb, "", 5), 4);
+        let kept = std::str::from_utf8(&sb.buf).expect("scrollback must stay valid UTF-8");
+        assert!(sb.buf.len() <= 5);
+        assert_eq!(kept, "cd");
+    }
+
+    #[test]
+    fn append_scrollback_enforces_cap_on_large_output() {
+        let mut sb = TerminalScrollback::default();
+        let chunk = "x".repeat(MAX_SCROLLBACK_BYTES + 123);
+        let seq = append_scrollback(&mut sb, &chunk, MAX_SCROLLBACK_BYTES);
+        assert_eq!(seq, 1);
+        assert_eq!(sb.buf.len(), MAX_SCROLLBACK_BYTES);
+        assert_eq!(sb.last_seq, 1);
     }
 }

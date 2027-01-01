@@ -51,6 +51,7 @@ const statusLabels: Record<SessionTabStatus, string> = {
 const protocolBadgeClasses: Record<Protocol, string> = {
   sftp: "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:border-blue-400/25 dark:bg-blue-500/15 dark:text-blue-300",
   scp: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300",
+  ssh: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300",
 };
 
 function getTabLabel(tab: SessionTab): string {

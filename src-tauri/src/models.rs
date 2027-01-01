@@ -8,6 +8,7 @@ use crate::transfer_control::ConflictPolicy;
 pub enum Protocol {
     Sftp,
     Scp,
+    Ssh,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -249,6 +249,7 @@ pub fn run() {
             commands::open_terminal,
             commands::write_terminal,
             commands::resize_terminal,
+            commands::get_terminal_snapshot,
             commands::close_terminal,
             commands::create_local_dir,
             commands::rename_local_entry,

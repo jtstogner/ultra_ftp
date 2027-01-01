@@ -878,7 +878,7 @@ async fn execute_transfer(
                         )
                         .await
                     }
-                    (Protocol::Scp, TransferDirection::Upload) => {
+                    (Protocol::Scp | Protocol::Ssh, TransferDirection::Upload) => {
                         scp::upload_file_cancellable(
                             &conn,
                             &request.local_path,
@@ -888,7 +888,7 @@ async fn execute_transfer(
                         )
                         .await
                     }
-                    (Protocol::Scp, TransferDirection::Download) => {
+                    (Protocol::Scp | Protocol::Ssh, TransferDirection::Download) => {
                         scp::download_file_cancellable(
                             &conn,
                             &request.remote_path,
@@ -1100,7 +1100,7 @@ async fn execute_transfer(
                                                     ));
                                                 }
                                             }
-                                            Protocol::Scp => {
+                                            Protocol::Scp | Protocol::Ssh => {
                                                 scp::upload_file_cancellable(
                                                     &conn_clone,
                                                     &abs_local,
@@ -1406,7 +1406,7 @@ async fn execute_transfer(
                                                         ));
                                                     }
                                                 }
-                                                Protocol::Scp => {
+                                                Protocol::Scp | Protocol::Ssh => {
                                                     scp::download_file_cancellable(
                                                         &conn_clone,
                                                         &abs_remote,
@@ -1917,6 +1917,14 @@ pub async fn resize_terminal(
 }
 
 #[tauri::command]
+pub async fn get_terminal_snapshot(
+    terminal_id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::ssh::terminal::TerminalSnapshot, AppError> {
+    state.terminals.get_terminal_snapshot(&terminal_id).await
+}
+
+#[tauri::command]
 pub async fn close_terminal(
     terminal_id: String,
     state: State<'_, AppState>,
@@ -2234,7 +2242,7 @@ pub async fn open_remote_file_for_edit(
                 Err(AppError::Sftp("SFTP subsystem is not initialized".into()))
             }
         }
-        Protocol::Scp => {
+        Protocol::Scp | Protocol::Ssh => {
             scp::download_file(&conn, &remote_path, &local_temp_str, |_, _| {}).await
         }
     };
@@ -2335,7 +2343,7 @@ pub async fn save_remote_edit(
                 return Err(AppError::Sftp("SFTP subsystem is not initialized".into()));
             }
         }
-        Protocol::Scp => {
+        Protocol::Scp | Protocol::Ssh => {
             scp::upload_file(&conn, &local_temp_path, &remote_path, |_, _| {}).await?
         }
     };

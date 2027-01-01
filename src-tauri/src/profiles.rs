@@ -555,4 +555,38 @@ mod tests {
 
         cleanup(&path);
     }
+
+    #[test]
+    fn saves_and_loads_ssh_protocol_profile() {
+        let path = temp_profiles_path();
+        let saved = upsert_profile(
+            &path,
+            SaveProfileInput {
+                id: None,
+                name: "SSH Box".into(),
+                group: Some("Servers".into()),
+                host: "ssh.example.com".into(),
+                port: 22,
+                username: "admin".into(),
+                protocol: Protocol::Ssh,
+                auth_type: SavedAuthType::Agent,
+                key_path: None,
+                proxy_jump: None,
+                default_remote_path: None,
+                default_local_path: None,
+                strict_host_key_checking: false,
+                secret_update: None,
+            },
+            &TEST_KEY,
+        )
+        .expect("ssh profile should save");
+
+        assert_eq!(saved.protocol, Protocol::Ssh);
+        let loaded = load_profiles_from(&path).expect("profiles should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].protocol, Protocol::Ssh);
+        assert_eq!(loaded[0].name, "SSH Box");
+
+        cleanup(&path);
+    }
 }

@@ -841,6 +841,12 @@ pub async fn connect_ssh(config: &ConnectionConfig) -> Result<ConnectSshResult, 
                 (None, cwd)
             }
         },
+        Protocol::Ssh => {
+            let cwd = scp::exec_pwd(&ssh)
+                .await
+                .unwrap_or_else(|_| "/".to_string());
+            (None, cwd)
+        }
     };
 
     let primary_active = if sftp.is_some() { 1 } else { 0 };

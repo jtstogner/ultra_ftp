@@ -32,6 +32,7 @@ import {
   RefreshCw,
   ServerOff,
   Shield,
+  Terminal as TerminalIcon,
   Trash2,
   X,
 } from "lucide-react";
@@ -83,6 +84,8 @@ interface FilePaneProps {
   onRequestPermissions?: (entry: FileEntry) => void;
   onRequestCompress?: (entries: FileEntry[], format: ArchiveFormat) => void;
   onRequestExtract?: (entry: FileEntry) => void;
+  onOpenTerminalHere?: (dirPath: string) => void;
+  terminalOpen?: boolean;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
   onRequestNewFolder: () => void;
   onRequestRename: (entry: FileEntry) => void;
@@ -371,6 +374,8 @@ export const FilePane = memo(function FilePane({
   onRequestPermissions,
   onRequestCompress,
   onRequestExtract,
+  onOpenTerminalHere,
+  terminalOpen = false,
   onOpenContextMenu,
   onRequestNewFolder,
   onRequestRename,
@@ -499,6 +504,7 @@ export const FilePane = memo(function FilePane({
     onRequestPermissions,
     onRequestCompress,
     onRequestExtract,
+    onOpenTerminalHere,
     onOpenContextMenu,
     onRequestNewFolder,
     onRequestRename,
@@ -528,6 +534,7 @@ export const FilePane = memo(function FilePane({
     onRequestPermissions,
     onRequestCompress,
     onRequestExtract,
+    onOpenTerminalHere,
     onOpenContextMenu,
     onRequestNewFolder,
     onRequestRename,
@@ -878,6 +885,16 @@ export const FilePane = memo(function FilePane({
             onSelect: () => cbs.onTransfer([entry]),
           },
         );
+        if (side === "remote" && cbs.onOpenTerminalHere) {
+          const termFn = cbs.onOpenTerminalHere;
+          items.push({
+            id: "open-terminal-folder",
+            label: "Open Terminal Here",
+            icon: TerminalIcon,
+            disabled: !isConnected,
+            onSelect: () => termFn(entry.path),
+          });
+        }
       } else {
         if (cbs.onQuickPreview) {
           const previewFn = cbs.onQuickPreview;
@@ -1020,6 +1037,17 @@ export const FilePane = memo(function FilePane({
         disabled: atRoot,
         onSelect: () => onNavigate(getParentPath(currentPath, side)),
       },
+    ];
+    if (side === "remote" && onOpenTerminalHere) {
+      items.push({
+        id: "open-terminal-here",
+        label: "Open Terminal Here",
+        icon: TerminalIcon,
+        disabled: !currentPath,
+        onSelect: () => onOpenTerminalHere(currentPath),
+      });
+    }
+    items.push(
       { type: "separator", id: "sep-1" },
       {
         id: "copy-cwd",
@@ -1034,7 +1062,7 @@ export const FilePane = memo(function FilePane({
         icon: RefreshCw,
         onSelect: onRefresh,
       },
-    ];
+    );
 
     onOpenContextMenu(e.clientX, e.clientY, items);
   }
@@ -1492,6 +1520,23 @@ export const FilePane = memo(function FilePane({
         >
           <Filter className="h-3.5 w-3.5" />
         </button>
+
+        {side === "remote" && onOpenTerminalHere && (
+          <button
+            type="button"
+            disabled={!connected}
+            onClick={() => onOpenTerminalHere(currentPath || "/")}
+            title="Open SSH terminal in current directory"
+            aria-label="Open SSH terminal in current directory"
+            className={`flex h-7 w-7 items-center justify-center rounded border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              terminalOpen
+                ? "border-blue-500/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+                : "border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            }`}
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         {side === "remote" && onEditRemoteFile && (
           <button

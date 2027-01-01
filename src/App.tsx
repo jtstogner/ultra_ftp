@@ -1,6 +1,4 @@
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -24,6 +22,7 @@ import {
   chmodRemoteEntry,
   clearCompletedTransfers,
   closeRemoteEdit,
+  closeTerminal,
   compressRemoteEntries,
   connect,
   connectProfile,
@@ -36,6 +35,7 @@ import {
   extractRemoteArchive,
   getLocalHome,
   getSettings,
+  getTerminalSnapshot,
   inspectLocalPaths,
   listLocalDir,
   listProfiles,
@@ -99,12 +99,9 @@ import {
 } from "./components/SessionTabBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { SyncModal, type SyncActionItem } from "./components/SyncModal";
+import { TerminalDrawer } from "./components/TerminalDrawer";
 import { TransferQueue } from "./components/TransferQueue";
 import { UpdateBanner } from "./components/UpdateBanner";
-
-const TerminalDrawer = lazy(() =>
-  import("./components/TerminalDrawer").then((m) => ({ default: m.TerminalDrawer })),
-);
 import { useTheme } from "./hooks/useTheme";
 import { compareDirectories } from "./utils/dirCompare";
 import { pruneSelectedPaths, reconcileFileEntries } from "./utils/fileEntries";
@@ -146,6 +143,8 @@ interface SessionTabEntry {
   remoteError: string | null;
   terminalId: string | null;
   terminalOpen: boolean;
+  terminalClosed: boolean;
+  terminalMaximized: boolean;
 }
 
 interface PendingHostKeyPrompt {
@@ -181,6 +180,8 @@ function createEmptyTab(): SessionTabEntry {
     remoteError: null,
     terminalId: null,
     terminalOpen: false,
+    terminalClosed: false,
+    terminalMaximized: false,
   };
 }
 
@@ -395,7 +396,6 @@ export default function App() {
   const [permissionsTarget, setPermissionsTarget] = useState<FileEntry | null>(null);
   const [previewState, setPreviewState] = useState<PreviewState | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
-  const [terminalMounted, setTerminalMounted] = useState(false);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? null,
@@ -889,6 +889,49 @@ export default function App() {
     [updateTab],
   );
 
+  const spawnTerminalForTab = useCallback(
+    async (
+      tabId: string,
+      sessionId: string,
+      initialDir: string | null,
+      maximized?: boolean,
+    ) => {
+      const prevTab = tabsRef.current.find((t) => t.id === tabId);
+      const oldTermId = prevTab?.terminalId ?? null;
+      if (oldTermId) {
+        closeTerminal(oldTermId).catch(() => {});
+      }
+
+      updateTab(tabId, (t) => ({
+        ...t,
+        terminalId: null,
+        terminalOpen: true,
+        terminalClosed: false,
+        terminalMaximized: maximized ?? t.terminalMaximized,
+      }));
+
+      try {
+        const termId = await openTerminal(80, 24, initialDir, sessionId);
+        const stillSameSession = tabsRef.current.some(
+          (t) => t.id === tabId && t.session?.sessionId === sessionId,
+        );
+        if (!stillSameSession) {
+          closeTerminal(termId).catch(() => {});
+          return;
+        }
+        updateTab(tabId, (t) => ({
+          ...t,
+          terminalId: termId,
+          terminalClosed: false,
+        }));
+      } catch (err) {
+        updateTab(tabId, (t) => ({ ...t, terminalClosed: true }));
+        setConnError(String(err));
+      }
+    },
+    [updateTab],
+  );
+
   const handleConnect = useCallback(
     async (config: ConnectionConfig) => {
       const tabId = ensureTargetTab({
@@ -926,7 +969,12 @@ export default function App() {
           remoteError: null,
         }));
         await setActiveSession(info.sessionId).catch(() => {});
-        await loadRemoteForTab(tabId, info.sessionId, info.initialRemotePath);
+        if (info.protocol === "ssh") {
+          void spawnTerminalForTab(tabId, info.sessionId, null, true);
+          void loadRemoteForTab(tabId, info.sessionId, info.initialRemotePath);
+        } else {
+          await loadRemoteForTab(tabId, info.sessionId, info.initialRemotePath);
+        }
       } catch (err) {
         const msg = String(err);
         updateTab(tabId, (t) => ({ ...t, status: "error", remoteError: msg }));
@@ -935,7 +983,7 @@ export default function App() {
         setConnecting(false);
       }
     },
-    [ensureTargetTab, loadRemoteForTab, updateTab],
+    [ensureTargetTab, loadRemoteForTab, spawnTerminalForTab, updateTab],
   );
 
   const handleConnectFromProfile = useCallback(
@@ -995,11 +1043,13 @@ export default function App() {
         if (profile.defaultLocalPath) {
           await loadLocal(profile.defaultLocalPath);
         }
-        await loadRemoteForTab(
-          tabId,
-          info.sessionId,
-          profile.defaultRemotePath || info.initialRemotePath,
-        );
+        const targetRemotePath = profile.defaultRemotePath || info.initialRemotePath;
+        if (info.protocol === "ssh") {
+          void spawnTerminalForTab(tabId, info.sessionId, null, true);
+          void loadRemoteForTab(tabId, info.sessionId, targetRemotePath);
+        } else {
+          await loadRemoteForTab(tabId, info.sessionId, targetRemotePath);
+        }
 
         try {
           await refreshProfiles();
@@ -1014,7 +1064,7 @@ export default function App() {
         setConnecting(false);
       }
     },
-    [ensureTargetTab, loadLocal, loadRemoteForTab, refreshProfiles, updateTab],
+    [ensureTargetTab, loadLocal, loadRemoteForTab, refreshProfiles, spawnTerminalForTab, updateTab],
   );
 
   const handleTrustHostKey = useCallback(async (info: HostKeyPromptInfo) => {
@@ -1068,6 +1118,8 @@ export default function App() {
         remoteError: null,
         terminalId: null,
         terminalOpen: false,
+        terminalClosed: false,
+        terminalMaximized: false,
       }));
       setCompareActive(false);
     }
@@ -1988,31 +2040,80 @@ export default function App() {
     if (!tabId || !currentTab || !currentTab.session) return;
 
     if (currentTab.terminalOpen) {
-      updateTab(tabId, (t) => ({ ...t, terminalOpen: false }));
+      updateTab(tabId, (t) => ({
+        ...t,
+        terminalOpen: false,
+        terminalMaximized: false,
+      }));
       return;
     }
 
-    setTerminalMounted(true);
-    updateTab(tabId, (t) => ({ ...t, terminalOpen: true }));
-    if (!currentTab.terminalId) {
-      try {
-        const termId = await openTerminal(
-          80,
-          24,
-          currentTab.remotePath || null,
-          currentTab.session.sessionId,
-        );
-        updateTab(tabId, (t) => ({ ...t, terminalId: termId }));
-      } catch (err) {
-        setConnError(String(err));
-      }
+    if (currentTab.terminalId && !currentTab.terminalClosed) {
+      updateTab(tabId, (t) => ({ ...t, terminalOpen: true }));
+      return;
     }
+
+    const initialDir =
+      currentTab.protocol === "ssh" ? null : currentTab.remotePath || null;
+    await spawnTerminalForTab(tabId, currentTab.session.sessionId, initialDir);
+  }, [spawnTerminalForTab, updateTab]);
+
+  const handleOpenTerminalHere = useCallback(
+    async (dirPath: string) => {
+      const tabId = activeTabIdRef.current;
+      const currentTab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tabId || !currentTab || !currentTab.session) return;
+
+      const targetDir = dirPath || currentTab.remotePath || "/";
+      if (currentTab.terminalId && !currentTab.terminalClosed) {
+        updateTab(tabId, (t) => ({
+          ...t,
+          terminalOpen: true,
+          terminalMaximized: false,
+        }));
+        void writeTerminal(
+          currentTab.terminalId,
+          `cd -- ${shellQuotePosix(targetDir)}\r`,
+        ).catch(() => {});
+        return;
+      }
+
+      await spawnTerminalForTab(
+        tabId,
+        currentTab.session.sessionId,
+        targetDir,
+        false,
+      );
+    },
+    [spawnTerminalForTab, updateTab],
+  );
+
+  const handleReconnectTerminal = useCallback(async () => {
+    const tabId = activeTabIdRef.current;
+    const currentTab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tabId || !currentTab || !currentTab.session) return;
+    const initialDir =
+      currentTab.protocol === "ssh" ? null : currentTab.remotePath || null;
+    await spawnTerminalForTab(tabId, currentTab.session.sessionId, initialDir);
+  }, [spawnTerminalForTab]);
+
+  const handleToggleTerminalMaximize = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    if (!tabId) return;
+    updateTab(tabId, (t) => ({
+      ...t,
+      terminalMaximized: !t.terminalMaximized,
+    }));
   }, [updateTab]);
 
   const handleCloseTerminalDrawer = useCallback(() => {
     const tabId = activeTabIdRef.current;
     if (!tabId) return;
-    updateTab(tabId, (t) => ({ ...t, terminalOpen: false }));
+    updateTab(tabId, (t) => ({
+      ...t,
+      terminalOpen: false,
+      terminalMaximized: false,
+    }));
   }, [updateTab]);
 
   const handleSendTerminalInput = useCallback((termId: string, data: string) => {
@@ -2028,8 +2129,8 @@ export default function App() {
 
   const handleSyncTerminalDir = useCallback((dir: string) => {
     const currentTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
-    if (!currentTab?.terminalId || !dir) return;
-    void writeTerminal(currentTab.terminalId, `cd ${shellQuotePosix(dir)}\r`);
+    if (!currentTab?.terminalId || currentTab.terminalClosed || !dir) return;
+    void writeTerminal(currentTab.terminalId, `cd -- ${shellQuotePosix(dir)}\r`);
   }, []);
 
   const handleSubscribeTerminalClosed = useCallback(
@@ -2037,7 +2138,7 @@ export default function App() {
       return onTerminalClosed((payload) => {
         setTabs((prev) =>
           prev.map((t) =>
-            t.terminalId === payload.terminalId ? { ...t, terminalId: null } : t,
+            t.terminalId === payload.terminalId ? { ...t, terminalClosed: true } : t,
           ),
         );
         handler(payload);
@@ -2045,6 +2146,48 @@ export default function App() {
     },
     [],
   );
+
+  // Global Ctrl+` / Cmd+` shortcut to toggle SSH terminal when connected.
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key !== "`" && e.code !== "Backquote") return;
+
+      if (
+        managerOpen ||
+        settingsOpen ||
+        syncModalOpen ||
+        dialog ||
+        hostKeyPrompt ||
+        conflictInfo ||
+        permissionsTarget ||
+        previewState
+      ) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const inXterm = Boolean(target?.classList?.contains("xterm-helper-textarea"));
+      if (!inXterm && isEditableElement(target)) return;
+      if (!sessionRef.current) return;
+
+      e.preventDefault();
+      void handleToggleTerminal();
+    };
+
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [
+    managerOpen,
+    settingsOpen,
+    syncModalOpen,
+    dialog,
+    hostKeyPrompt,
+    conflictInfo,
+    permissionsTarget,
+    previewState,
+    handleToggleTerminal,
+  ]);
 
   const requestNewFolder = useCallback(
     (side: "local" | "remote") => {
@@ -2392,6 +2535,9 @@ export default function App() {
 
   const activeProfileName = activeTab?.profileName ?? null;
   const activeEditPrompt = pendingEditPrompts[0] ?? null;
+  const isTerminalMaximized = Boolean(
+    activeTab?.terminalOpen && activeTab?.terminalMaximized && session,
+  );
   const terminalLabel = session
     ? activeProfileName || `${session.username}@${session.host}`
     : "Disconnected";
@@ -2439,7 +2585,7 @@ export default function App() {
         style={{
           gridTemplateColumns: `minmax(180px, ${leftPanePct}%) 5px minmax(180px, 1fr)`,
         }}
-        className="grid min-h-0 flex-1 overflow-hidden"
+        className={`grid min-h-0 flex-1 overflow-hidden ${isTerminalMaximized ? "hidden" : ""}`}
       >
         <FilePane
           title="Local"
@@ -2520,6 +2666,8 @@ export default function App() {
           onRequestPermissions={handleRequestPermissions}
           onRequestCompress={handleRequestCompress}
           onRequestExtract={handleRequestExtract}
+          onOpenTerminalHere={handleOpenTerminalHere}
+          terminalOpen={Boolean(activeTab?.terminalOpen)}
           onOpenContextMenu={openContextMenu}
           onRequestNewFolder={handleRequestRemoteNewFolder}
           onRequestRename={handleRequestRemoteRename}
@@ -2583,23 +2731,25 @@ export default function App() {
         onDismiss={handleDismissDeletion}
       />
 
-      {terminalMounted && (
-        <Suspense fallback={null}>
-          <TerminalDrawer
-            isOpen={Boolean(activeTab?.terminalOpen && session)}
-            terminalId={activeTab?.terminalId ?? null}
-            sessionLabel={terminalLabel}
-            remotePath={remotePath}
-            connected={session !== null}
-            onSendInput={handleSendTerminalInput}
-            onResize={handleResizeTerminal}
-            onClose={handleCloseTerminalDrawer}
-            onSyncDir={handleSyncTerminalDir}
-            onSubscribeData={onTerminalData}
-            onSubscribeClosed={handleSubscribeTerminalClosed}
-          />
-        </Suspense>
-      )}
+      <TerminalDrawer
+        isOpen={Boolean(activeTab?.terminalOpen && session)}
+        terminalId={activeTab?.terminalId ?? null}
+        protocol={session?.protocol}
+        sessionLabel={terminalLabel}
+        remotePath={remotePath}
+        connected={session !== null}
+        maximized={isTerminalMaximized}
+        onToggleMaximize={handleToggleTerminalMaximize}
+        onReconnect={handleReconnectTerminal}
+        onGetSnapshot={getTerminalSnapshot}
+        onSendInput={handleSendTerminalInput}
+        onResize={handleResizeTerminal}
+        onClose={handleCloseTerminalDrawer}
+        onSyncDir={handleSyncTerminalDir}
+        onOpenContextMenu={openContextMenu}
+        onSubscribeData={onTerminalData}
+        onSubscribeClosed={handleSubscribeTerminalClosed}
+      />
 
       <div
         role="separator"
@@ -2611,6 +2761,8 @@ export default function App() {
         onDoubleClick={handleResetHorizontalSplit}
         onKeyDown={handleHorizontalSplitKeyDown}
         className={`group relative flex h-[5px] shrink-0 cursor-row-resize items-center justify-center bg-zinc-200 transition-colors focus:outline-none dark:bg-zinc-800 ${
+          isTerminalMaximized ? "hidden " : ""
+        }${
           draggingSplit === "horizontal"
             ? "bg-blue-500 dark:bg-blue-500"
             : "hover:bg-blue-500/70 focus-visible:bg-blue-500 dark:hover:bg-blue-500/70"
@@ -2622,7 +2774,7 @@ export default function App() {
       <div
         ref={queueWrapRef}
         style={{ height: `${queueHeight}px`, maxHeight: "65vh" }}
-        className="flex shrink-0 flex-col overflow-hidden"
+        className={`flex shrink-0 flex-col overflow-hidden ${isTerminalMaximized ? "hidden" : ""}`}
       >
         <TransferQueue
           transfers={transfers}

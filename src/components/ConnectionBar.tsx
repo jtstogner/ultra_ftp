@@ -190,6 +190,7 @@ export const ConnectionBar = memo(function ConnectionBar({
         >
           <option value="sftp">SFTP</option>
           <option value="scp">SCP</option>
+          <option value="ssh">SSH</option>
         </select>
 
         {/* Host */}
@@ -384,7 +385,11 @@ export const ConnectionBar = memo(function ConnectionBar({
               <button
                 type="button"
                 onClick={onToggleTerminal}
-                title={terminalOpen ? "Hide SSH Terminal" : "Open SSH Terminal"}
+                title={
+                  terminalOpen
+                    ? "Hide SSH Terminal (Ctrl+` / ⌘`)"
+                    : "Open SSH Terminal (Ctrl+` / ⌘`)"
+                }
                 aria-label="Toggle SSH Terminal"
                 aria-pressed={terminalOpen}
                 className={`flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition ${
@@ -394,7 +399,7 @@ export const ConnectionBar = memo(function ConnectionBar({
                 }`}
               >
                 <TerminalIcon className="h-3.5 w-3.5" />
-                <span className="hidden xl:inline">Terminal</span>
+                <span>Terminal</span>
               </button>
             </>
           )}

@@ -17,6 +17,7 @@ import type {
   SaveProfileInput,
   TerminalClosedEvent,
   TerminalDataEvent,
+  TerminalSnapshot,
   ThemePreference,
   TransferProgressEvent,
   TransferRecord,
@@ -191,6 +192,10 @@ export function resizeTerminal(
   rows: number,
 ): Promise<void> {
   return invoke<void>("resize_terminal", { terminalId, cols, rows });
+}
+
+export function getTerminalSnapshot(terminalId: string): Promise<TerminalSnapshot> {
+  return invoke<TerminalSnapshot>("get_terminal_snapshot", { terminalId });
 }
 
 export function closeTerminal(terminalId: string): Promise<void> {

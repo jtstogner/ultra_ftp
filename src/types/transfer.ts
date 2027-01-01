@@ -1,4 +1,4 @@
-export type Protocol = "sftp" | "scp";
+export type Protocol = "sftp" | "scp" | "ssh";
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -200,7 +200,15 @@ export interface AppSettings {
 
 export interface TerminalDataEvent {
   terminalId: string;
+  seq: number;
   data: string;
+}
+
+export interface TerminalSnapshot {
+  terminalId: string;
+  data: string;
+  lastSeq: number;
+  closed: boolean;
 }
 
 export interface TerminalClosedEvent {

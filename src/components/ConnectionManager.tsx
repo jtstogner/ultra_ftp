@@ -646,6 +646,7 @@ export function ConnectionManager({
                   >
                     <option value="sftp">SFTP</option>
                     <option value="scp">SCP</option>
+                    <option value="ssh">SSH</option>
                   </select>
                 </div>
                 <div className="col-span-5">
