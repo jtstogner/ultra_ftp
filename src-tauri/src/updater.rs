@@ -602,6 +602,33 @@ pub async fn install_github_release_update(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn strip_linux_deleted_suffix(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_relaunch_exe(captured: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = captured {
+        let cleaned = strip_linux_deleted_suffix(&path);
+        if cleaned.exists() {
+            return cleaned;
+        }
+    }
+    for candidate in ["/usr/bin/ultra-ftp", "/usr/local/bin/ultra-ftp"] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    PathBuf::from("ultra-ftp")
+}
+
 #[cfg(target_os = "linux")]
 fn schedule_relaunch_and_exit(app: &AppHandle, target_exe: PathBuf) -> Result<(), AppError> {
     std::process::Command::new(&target_exe)
@@ -609,7 +636,12 @@ fn schedule_relaunch_and_exit(app: &AppHandle, target_exe: PathBuf) -> Result<()
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| AppError::Update(format!("Update installed, but failed to relaunch: {e}")))?;
+        .map_err(|e| {
+            AppError::Update(format!(
+                "Update installed, but failed to relaunch '{}': {e}",
+                target_exe.display()
+            ))
+        })?;
 
     emit_progress(app, "restarting", 1, Some(1), Some(1.0));
     let app_clone = app.clone();
@@ -683,6 +715,7 @@ async fn install_downloaded_asset(
             })
         }
         InstallKind::Deb | InstallKind::Rpm => {
+            let exe_before_install = std::env::current_exe().ok();
             let pkg_path = asset_path.to_path_buf();
             let status_res = tokio::task::spawn_blocking(move || {
                 let mut cmd = std::process::Command::new("pkexec");
@@ -715,11 +748,7 @@ async fn install_downloaded_asset(
                     let code = output.status.code();
                     if output.status.success() {
                         let _ = fs::remove_dir_all(staging_dir);
-                        let exe = std::env::current_exe().map_err(|e| {
-                            AppError::Update(format!(
-                                "Update installed, but failed to locate executable for relaunch: {e}"
-                            ))
-                        })?;
+                        let exe = resolve_linux_relaunch_exe(exe_before_install);
                         schedule_relaunch_and_exit(app, exe)?;
                         Ok(InstallUpdateOutcome {
                             relaunching: true,
@@ -1168,6 +1197,18 @@ mod tests {
         assert_eq!(
             find_enclosing_macos_app_bundle(Path::new("/usr/bin/ultra-ftp")),
             None
+        );
+    }
+
+    #[test]
+    fn strip_linux_deleted_suffix_handles_replaced_binary_path() {
+        assert_eq!(
+            strip_linux_deleted_suffix(Path::new("/usr/bin/ultra-ftp (deleted)")),
+            PathBuf::from("/usr/bin/ultra-ftp")
+        );
+        assert_eq!(
+            strip_linux_deleted_suffix(Path::new("/usr/bin/ultra-ftp")),
+            PathBuf::from("/usr/bin/ultra-ftp")
         );
     }
 }
