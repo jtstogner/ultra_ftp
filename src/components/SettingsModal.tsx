@@ -9,6 +9,8 @@ import {
   Loader2,
   Save,
   Settings,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { pickEditorExecutable } from "../api/tauri";
@@ -19,6 +21,7 @@ import {
   type UpdateInfo,
 } from "../api/updater";
 import type { AppSettings, ConflictPolicy } from "../types/transfer";
+import { playSound, type SoundEffect } from "../utils/sounds";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -48,6 +51,14 @@ const EDITOR_PRESETS: { label: string; value: string }[] = [
 
 const CONCURRENCY_PRESETS = [1, 2, 4, 8, 12];
 
+const SOUND_PREVIEWS: { effect: SoundEffect; label: string }[] = [
+  { effect: "connect", label: "Connect" },
+  { effect: "disconnect", label: "Disconnect" },
+  { effect: "transferComplete", label: "Transfer" },
+  { effect: "alert", label: "Alert" },
+  { effect: "error", label: "Error" },
+];
+
 export function SettingsModal({
   isOpen,
   settings,
@@ -59,6 +70,7 @@ export function SettingsModal({
   const [editor, setEditor] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(4);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>("ask");
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -74,6 +86,7 @@ export function SettingsModal({
     setEditor(settings.defaultEditor ?? "");
     setMaxConcurrent(settings.maxConcurrentTransfers || 4);
     setConflictPolicy(settings.defaultConflictPolicy ?? "ask");
+    setSoundEnabled(settings.soundEnabled ?? true);
     setError(null);
     setSaving(false);
     setCheckingUpdate(false);
@@ -141,6 +154,7 @@ export function SettingsModal({
         defaultEditor: editor.trim() || null,
         maxConcurrentTransfers: Math.min(16, Math.max(1, maxConcurrent)),
         defaultConflictPolicy: conflictPolicy,
+        soundEnabled,
       });
       onClose();
     } catch (err) {
@@ -277,6 +291,46 @@ export function SettingsModal({
               Controls what happens when uploading or downloading a file that already exists
               at the destination.
             </p>
+          </div>
+
+          <div className="h-px bg-zinc-200 dark:bg-zinc-800" />
+
+          {/* Audio Indicators section */}
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2">
+              {soundEnabled ? (
+                <Volume2 className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
+              ) : (
+                <VolumeX className="h-4 w-4 text-zinc-400 dark:text-zinc-500" />
+              )}
+              <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                Audio Indicators
+              </span>
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-700 select-none dark:text-zinc-300">
+              <input
+                type="checkbox"
+                checked={soundEnabled}
+                onChange={(e) => setSoundEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-950"
+              />
+              Play sound effects for connections, transfers, alerts, and errors
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                Preview:
+              </span>
+              {SOUND_PREVIEWS.map(({ effect, label }) => (
+                <button
+                  key={effect}
+                  type="button"
+                  onClick={() => playSound(effect, { force: true })}
+                  className="rounded-md border border-zinc-300 bg-zinc-50 px-2 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="h-px bg-zinc-200 dark:bg-zinc-800" />

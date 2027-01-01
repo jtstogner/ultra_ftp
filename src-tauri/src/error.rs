@@ -18,6 +18,8 @@ pub enum AppError {
     Sftp(String),
     #[error("SCP error: {0}")]
     Scp(String),
+    #[error("FTP error: {0}")]
+    Ftp(String),
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
     #[error("Not connected to a remote host")]

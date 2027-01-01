@@ -847,6 +847,11 @@ pub async fn connect_ssh(config: &ConnectionConfig) -> Result<ConnectSshResult, 
                 .unwrap_or_else(|_| "/".to_string());
             (None, cwd)
         }
+        Protocol::Ftp | Protocol::Ftps => {
+            return Err(AppError::InvalidInput(
+                "FTP/FTPS connections are not handled by the SSH transport".into(),
+            ));
+        }
     };
 
     let primary_active = if sftp.is_some() { 1 } else { 0 };

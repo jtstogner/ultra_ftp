@@ -171,7 +171,7 @@ fn format_size_human(bytes: u64) -> String {
     }
 }
 
-fn classify_preview(path: &str, bytes: &[u8], total_size: u64) -> FilePreview {
+pub(crate) fn classify_preview(path: &str, bytes: &[u8], total_size: u64) -> FilePreview {
     let ext = lowercase_extension(path);
 
     if let Some(mime) = image_mime_for_extension(&ext) {
@@ -252,7 +252,7 @@ fn classify_preview(path: &str, bytes: &[u8], total_size: u64) -> FilePreview {
     }
 }
 
-fn preview_read_limit(path: &str) -> usize {
+pub(crate) fn preview_read_limit(path: &str) -> usize {
     let ext = lowercase_extension(path);
     if image_mime_for_extension(&ext).is_some() {
         MAX_IMAGE_PREVIEW_BYTES + 1

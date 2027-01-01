@@ -4,15 +4,78 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::error::AppError;
-use crate::models::TransferRecord;
+use crate::ftp::FtpConnection;
+use crate::models::{Protocol, TransferRecord};
 use crate::remote_edit::ActiveRemoteEdit;
 use crate::ssh::terminal::TerminalManager;
 use crate::ssh::ActiveConnection;
 use crate::transfer_control::TransferRegistry;
 use crate::transfer_limiter::{ConcurrencyLimiter, DEFAULT_MAX_CONCURRENT_TRANSFERS};
 
+#[derive(Clone)]
+pub enum ActiveSession {
+    Ssh(Arc<ActiveConnection>),
+    Ftp(Arc<FtpConnection>),
+}
+
+impl ActiveSession {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Ssh(c) => &c.session_id,
+            Self::Ftp(c) => &c.session_id,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn host(&self) -> &str {
+        match self {
+            Self::Ssh(c) => &c.host,
+            Self::Ftp(c) => &c.host,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn port(&self) -> u16 {
+        match self {
+            Self::Ssh(c) => c.port,
+            Self::Ftp(c) => c.port,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn username(&self) -> &str {
+        match self {
+            Self::Ssh(c) => &c.username,
+            Self::Ftp(c) => &c.username,
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Ssh(c) => c.protocol,
+            Self::Ftp(c) => c.protocol,
+        }
+    }
+
+    pub fn as_ssh(&self) -> Result<&Arc<ActiveConnection>, AppError> {
+        match self {
+            Self::Ssh(c) => Ok(c),
+            Self::Ftp(_) => Err(AppError::InvalidInput(
+                "This action is not supported over FTP/FTPS".into(),
+            )),
+        }
+    }
+
+    pub async fn disconnect_all(&self, reason: &str) {
+        match self {
+            Self::Ssh(c) => c.disconnect_all(reason).await,
+            Self::Ftp(c) => c.disconnect_all().await,
+        }
+    }
+}
+
 pub struct AppState {
-    pub sessions: Mutex<HashMap<String, Arc<ActiveConnection>>>,
+    pub sessions: Mutex<HashMap<String, ActiveSession>>,
     pub active_session_id: Mutex<Option<String>>,
     pub transfers: Mutex<Vec<TransferRecord>>,
     pub transfer_registry: TransferRegistry,
@@ -27,7 +90,7 @@ impl AppState {
     pub async fn resolve_connection(
         &self,
         session_id: Option<&str>,
-    ) -> Result<Arc<ActiveConnection>, AppError> {
+    ) -> Result<ActiveSession, AppError> {
         let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
         let resolved_id = match requested {
             Some(id) => id.to_string(),
@@ -45,11 +108,11 @@ impl AppState {
             .ok_or(AppError::NotConnected)
     }
 
-    pub async fn insert_session(&self, conn: Arc<ActiveConnection>) {
-        let id = conn.session_id.clone();
+    pub async fn insert_session(&self, session: ActiveSession) {
+        let id = session.session_id().to_string();
         {
             let mut sessions = self.sessions.lock().await;
-            sessions.insert(id.clone(), conn);
+            sessions.insert(id.clone(), session);
         }
         *self.active_session_id.lock().await = Some(id);
     }
@@ -67,7 +130,7 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn remove_session(&self, session_id: Option<&str>) -> Option<Arc<ActiveConnection>> {
+    pub async fn remove_session(&self, session_id: Option<&str>) -> Option<ActiveSession> {
         let requested = session_id.map(str::trim).filter(|s| !s.is_empty());
         let target_id = match requested {
             Some(id) => id.to_string(),

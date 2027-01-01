@@ -368,6 +368,8 @@ export function ConnectionManager({
   async function handleConnectClick() {
     setError(null);
     if (
+      form.protocol !== "ftp" &&
+      form.protocol !== "ftps" &&
       form.authType === "password" &&
       sessionSecret.length === 0 &&
       (!form.hasSavedSecret || clearSavedSecret)
@@ -639,14 +641,33 @@ export function ConnectionManager({
                   <select
                     id="pm-protocol"
                     value={form.protocol}
-                    onChange={(e) =>
-                      setForm((p) => ({ ...p, protocol: e.target.value as Protocol }))
-                    }
+                    onChange={(e) => {
+                      const next = e.target.value as Protocol;
+                      const nextIsFtp = next === "ftp" || next === "ftps";
+                      setForm((p) => {
+                        const prevIsFtp = p.protocol === "ftp" || p.protocol === "ftps";
+                        return {
+                          ...p,
+                          protocol: next,
+                          port:
+                            nextIsFtp && !prevIsFtp && p.port === "22"
+                              ? "21"
+                              : !nextIsFtp &&
+                                  prevIsFtp &&
+                                  (p.port === "21" || p.port === "990")
+                                ? "22"
+                                : p.port,
+                          authType: nextIsFtp ? "password" : p.authType,
+                        };
+                      });
+                    }}
                     className={inputClass}
                   >
                     <option value="sftp">SFTP</option>
                     <option value="scp">SCP</option>
                     <option value="ssh">SSH</option>
+                    <option value="ftp">FTP</option>
+                    <option value="ftps">FTPS</option>
                   </select>
                 </div>
                 <div className="col-span-5">
@@ -680,19 +701,32 @@ export function ConnectionManager({
                 </div>
                 <div className="col-span-3">
                   <label className={labelClass} htmlFor="pm-user">
-                    Username *
+                    {form.protocol === "ftp" || form.protocol === "ftps"
+                      ? "Username"
+                      : "Username *"}
                   </label>
                   <input
                     id="pm-user"
                     type="text"
-                    required
+                    required={form.protocol !== "ftp" && form.protocol !== "ftps"}
                     value={form.username}
                     onChange={(e) => setForm((p) => ({ ...p, username: e.target.value }))}
-                    placeholder="deploy"
+                    placeholder={
+                      form.protocol === "ftp" || form.protocol === "ftps"
+                        ? "anonymous"
+                        : "deploy"
+                    }
                     className={inputClass}
                   />
                 </div>
               </div>
+
+              {form.protocol === "ftps" && (
+                <p className="-mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  FTPS uses Explicit TLS (AUTH TLS) on port 21, or Implicit TLS automatically on
+                  port 990.
+                </p>
+              )}
 
               {/* Authentication */}
               <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-950/60">
@@ -703,13 +737,14 @@ export function ConnectionManager({
                   <div className="flex h-7 rounded-md border border-zinc-300 bg-zinc-100 p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
                     <button
                       type="button"
+                      disabled={form.protocol === "ftp" || form.protocol === "ftps"}
                       onClick={() => {
                         setForm((p) => ({ ...p, authType: "privateKey" }));
                         setSessionSecret("");
                         setClearSavedSecret(true);
                         setError(null);
                       }}
-                      className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+                      className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition disabled:opacity-40 ${
                         form.authType === "privateKey"
                           ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
                           : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
@@ -737,13 +772,14 @@ export function ConnectionManager({
                     </button>
                     <button
                       type="button"
+                      disabled={form.protocol === "ftp" || form.protocol === "ftps"}
                       onClick={() => {
                         setForm((p) => ({ ...p, authType: "agent" }));
                         setSessionSecret("");
                         setClearSavedSecret(true);
                         setError(null);
                       }}
-                      className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition ${
+                      className={`flex items-center gap-1 rounded px-2 text-[11px] font-medium transition disabled:opacity-40 ${
                         form.authType === "agent"
                           ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100"
                           : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
@@ -867,7 +903,9 @@ export function ConnectionManager({
                       placeholder={
                         showingSavedBadge
                           ? "•••••••• (saved — leave blank to keep, or type to replace)"
-                          : "Enter password"
+                          : form.protocol === "ftp" || form.protocol === "ftps"
+                            ? "Leave blank for anonymous FTP"
+                            : "Enter password"
                       }
                       className={inputClass}
                     />
@@ -898,20 +936,22 @@ export function ConnectionManager({
                 )}
               </div>
 
-              {/* ProxyJump / Bastion */}
-              <div>
-                <label className={labelClass} htmlFor="pm-proxy-jump">
-                  ProxyJump / Bastion Host (optional)
-                </label>
-                <input
-                  id="pm-proxy-jump"
-                  type="text"
-                  value={form.proxyJump}
-                  onChange={(e) => setForm((p) => ({ ...p, proxyJump: e.target.value }))}
-                  placeholder="user@bastion.example.com:22"
-                  className={`${inputClass} font-mono`}
-                />
-              </div>
+              {/* ProxyJump / Bastion (SSH only) */}
+              {form.protocol !== "ftp" && form.protocol !== "ftps" && (
+                <div>
+                  <label className={labelClass} htmlFor="pm-proxy-jump">
+                    ProxyJump / Bastion Host (optional)
+                  </label>
+                  <input
+                    id="pm-proxy-jump"
+                    type="text"
+                    value={form.proxyJump}
+                    onChange={(e) => setForm((p) => ({ ...p, proxyJump: e.target.value }))}
+                    placeholder="user@bastion.example.com:22"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+              )}
 
               {/* Default Directories */}
               <div className="grid grid-cols-2 gap-3">
@@ -957,19 +997,21 @@ export function ConnectionManager({
                 </div>
               </div>
 
-              {/* Strict host key checking */}
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-700 select-none dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={form.strictHostKeyChecking}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, strictHostKeyChecking: e.target.checked }))
-                  }
-                  className="h-3.5 w-3.5 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-950"
-                />
-                <ShieldCheck className="h-3.5 w-3.5 text-zinc-500 dark:text-zinc-400" />
-                Strict host key checking (known_hosts)
-              </label>
+              {/* Strict host key checking (SSH only) */}
+              {form.protocol !== "ftp" && form.protocol !== "ftps" && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-700 select-none dark:text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={form.strictHostKeyChecking}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, strictHostKeyChecking: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-950"
+                  />
+                  <ShieldCheck className="h-3.5 w-3.5 text-zinc-500 dark:text-zinc-400" />
+                  Strict host key checking (known_hosts)
+                </label>
+              )}
 
               {error && (
                 <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/60 dark:text-rose-200">

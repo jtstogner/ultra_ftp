@@ -11,6 +11,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
+use crate::ftp;
 use crate::local_fs;
 use crate::models::{
     AppSettings, AuthMethod, ConnectOutcome, ConnectionConfig, ConnectionProfile, DeletePhase,
@@ -23,8 +24,8 @@ use crate::remote_edit::{self, ActiveRemoteEdit};
 use crate::settings;
 use crate::ssh::config_import::ImportedSshHost;
 use crate::ssh::tools::FilePreview;
-use crate::ssh::{self, config_import, host_keys, scp, sftp, sftp_resume, tools, ActiveConnection, ConnectSshResult};
-use crate::state::AppState;
+use crate::ssh::{self, config_import, host_keys, scp, sftp, sftp_resume, tools, ConnectSshResult};
+use crate::state::{ActiveSession, AppState};
 use crate::transfer_control::{
     decide_conflict_action, ConflictAction, ConflictPolicy, SpeedTracker, TransferRegistry,
     DEFAULT_SPEED_WINDOW,
@@ -55,7 +56,10 @@ fn can_resume_transfer(
     transferred: u64,
     total: u64,
 ) -> bool {
-    protocol == Protocol::Sftp && !is_dir && transferred > 0 && (total == 0 || transferred < total)
+    matches!(protocol, Protocol::Sftp | Protocol::Ftp | Protocol::Ftps)
+        && !is_dir
+        && transferred > 0
+        && (total == 0 || transferred < total)
 }
 
 const PROGRESS_BYTE_INTERVAL: u64 = 128 * 1024;
@@ -76,7 +80,7 @@ fn group_dirs_by_depth(rel_dirs: &[String]) -> BTreeMap<usize, Vec<String>> {
 
 #[allow(clippy::too_many_arguments)]
 async fn create_remote_dirs_parallel(
-    conn: &Arc<ActiveConnection>,
+    conn: &ActiveSession,
     limiter: &Arc<ConcurrencyLimiter>,
     remote_root: &str,
     rel_dirs: &[String],
@@ -90,10 +94,17 @@ async fn create_remote_dirs_parallel(
     if cancel_token.load(Ordering::Acquire) {
         return Err(AppError::Cancelled);
     }
-    if let Some(sftp_session) = &conn.sftp {
-        sftp::ensure_dir(sftp_session, remote_root).await?;
-    } else {
-        scp::exec_mkdir_p(conn, remote_root).await?;
+    match conn {
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::ensure_dir(sftp_session, remote_root).await?;
+            } else {
+                scp::exec_mkdir_p(ssh_conn, remote_root).await?;
+            }
+        }
+        ActiveSession::Ftp(ftp_conn) => {
+            ftp_conn.ensure_dir(remote_root).await?;
+        }
     }
 
     let total_dirs = rel_dirs.len();
@@ -111,7 +122,7 @@ async fn create_remote_dirs_parallel(
         let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
         for rel_dir in dirs_at_depth {
             let target_dir = join_remote(remote_root, &rel_dir);
-            let conn_clone = Arc::clone(conn);
+            let conn_clone = conn.clone();
             let limiter_clone = Arc::clone(limiter);
             let app_clone = app.clone();
             let id_clone = transfer_id.to_string();
@@ -125,10 +136,17 @@ async fn create_remote_dirs_parallel(
                 if cancel_clone.load(Ordering::Acquire) {
                     return Err(AppError::Cancelled);
                 }
-                if let Some(sftp_session) = &conn_clone.sftp {
-                    sftp::create_dir_if_missing(sftp_session, &target_dir).await?;
-                } else {
-                    scp::exec_mkdir_p(&conn_clone, &target_dir).await?;
+                match &conn_clone {
+                    ActiveSession::Ssh(ssh_conn) => {
+                        if let Some(sftp_session) = &ssh_conn.sftp {
+                            sftp::create_dir_if_missing(sftp_session, &target_dir).await?;
+                        } else {
+                            scp::exec_mkdir_p(ssh_conn, &target_dir).await?;
+                        }
+                    }
+                    ActiveSession::Ftp(ftp_conn) => {
+                        ftp_conn.create_dir_if_missing(&target_dir).await?;
+                    }
                 }
 
                 let done = created_clone.fetch_add(1, Ordering::Relaxed) + 1;
@@ -323,7 +341,7 @@ fn join_remote(base: &str, rel: &str) -> String {
 }
 
 async fn collect_remote_tree(
-    conn: &ActiveConnection,
+    conn: &ActiveSession,
     remote_root: &str,
 ) -> Result<(Vec<String>, Vec<(String, String, u64)>, u64), AppError> {
     let mut rel_dirs = Vec::new();
@@ -334,10 +352,15 @@ async fn collect_remote_tree(
     queue.push_back((remote_root.to_string(), String::new()));
 
     while let Some((abs_dir, rel_dir)) = queue.pop_front() {
-        let entries = if let Some(sftp_session) = &conn.sftp {
-            sftp::list_dir(sftp_session, &abs_dir).await?
-        } else {
-            scp::exec_list_dir(conn, &abs_dir).await?
+        let entries = match conn {
+            ActiveSession::Ssh(ssh_conn) => {
+                if let Some(sftp_session) = &ssh_conn.sftp {
+                    sftp::list_dir(sftp_session, &abs_dir).await?
+                } else {
+                    scp::exec_list_dir(ssh_conn, &abs_dir).await?
+                }
+            }
+            ActiveSession::Ftp(ftp_conn) => ftp_conn.list_dir(&abs_dir).await?,
         };
 
         for entry in entries {
@@ -396,10 +419,15 @@ pub async fn stat_remote_entry(
     state: State<'_, AppState>,
 ) -> Result<Option<FileEntry>, AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    if let Some(sftp_session) = &conn.sftp {
-        sftp::stat_entry(sftp_session, &path).await
-    } else {
-        scp::exec_stat_entry(&conn, &path).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::stat_entry(sftp_session, &path).await
+            } else {
+                scp::exec_stat_entry(ssh_conn, &path).await
+            }
+        }
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.stat_entry(&path).await,
     }
 }
 
@@ -408,6 +436,20 @@ pub async fn connect(
     config: ConnectionConfig,
     state: State<'_, AppState>,
 ) -> Result<ConnectOutcome, AppError> {
+    if matches!(config.protocol, Protocol::Ftp | Protocol::Ftps) {
+        let (conn, initial_remote_path) = ftp::connect_ftp(&config).await?;
+        let info = SessionInfo {
+            session_id: conn.session_id.clone(),
+            host: conn.host.clone(),
+            port: conn.port,
+            username: conn.username.clone(),
+            protocol: conn.protocol,
+            initial_remote_path,
+        };
+        state.insert_session(ActiveSession::Ftp(Arc::new(conn))).await;
+        return Ok(ConnectOutcome::Connected { session: info });
+    }
+
     match ssh::connect_ssh(&config).await? {
         ConnectSshResult::HostKeyPrompt(prompt) => Ok(ConnectOutcome::HostKeyPrompt { prompt }),
         ConnectSshResult::Connected(conn, initial_remote_path) => {
@@ -419,7 +461,7 @@ pub async fn connect(
                 protocol: conn.protocol,
                 initial_remote_path,
             };
-            state.insert_session(Arc::new(conn)).await;
+            state.insert_session(ActiveSession::Ssh(Arc::new(conn))).await;
             Ok(ConnectOutcome::Connected { session: info })
         }
     }
@@ -439,13 +481,14 @@ pub async fn disconnect(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if let Some(conn) = state.remove_session(session_id.as_deref()).await {
-        state.terminals.close_all_for_session(&conn.session_id).await;
+        let sid = conn.session_id().to_string();
+        state.terminals.close_all_for_session(&sid).await;
 
         let edits_to_clean: Vec<ActiveRemoteEdit> = {
             let mut edits = state.remote_edits.lock().await;
             let keys: Vec<String> = edits
                 .iter()
-                .filter(|(_, e)| e.session.session_id == conn.session_id)
+                .filter(|(_, e)| e.session.session_id == sid)
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter().filter_map(|k| edits.remove(&k)).collect()
@@ -468,10 +511,15 @@ pub async fn list_remote_dir(
 ) -> Result<Vec<FileEntry>, AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
 
-    if let Some(sftp_session) = &conn.sftp {
-        sftp::list_dir(sftp_session, &path).await
-    } else {
-        scp::exec_list_dir(&conn, &path).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::list_dir(sftp_session, &path).await
+            } else {
+                scp::exec_list_dir(ssh_conn, &path).await
+            }
+        }
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.list_dir(&path).await,
     }
 }
 
@@ -613,7 +661,7 @@ async fn execute_transfer(
     state: State<'_, AppState>,
 ) -> Result<TransferRecord, AppError> {
     let conn = state.resolve_connection(request.session_id.as_deref()).await?;
-    let session_id = conn.session_id.clone();
+    let session_id = conn.session_id().to_string();
 
     let transfer_id = request
         .id
@@ -639,7 +687,7 @@ async fn execute_transfer(
         id: transfer_id.clone(),
         session_id: Some(session_id.clone()),
         direction: request.direction,
-        protocol: conn.protocol,
+        protocol: conn.protocol(),
         local_path: request.local_path.clone(),
         remote_path: request.remote_path.clone(),
         is_dir: request.is_dir,
@@ -748,30 +796,48 @@ async fn execute_transfer(
                                     .await
                                     .ok()
                                     .flatten();
-                                let dst = if let Some(sftp_session) = &conn.sftp {
-                                    sftp::stat_entry(sftp_session, &request.remote_path)
+                                let dst = match &conn {
+                                    ActiveSession::Ssh(ssh_conn) => {
+                                        if let Some(sftp_session) = &ssh_conn.sftp {
+                                            sftp::stat_entry(sftp_session, &request.remote_path)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                        } else {
+                                            scp::exec_stat_entry(ssh_conn, &request.remote_path)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                        }
+                                    }
+                                    ActiveSession::Ftp(ftp_conn) => ftp_conn
+                                        .stat_entry(&request.remote_path)
                                         .await
                                         .ok()
-                                        .flatten()
-                                } else {
-                                    scp::exec_stat_entry(&conn, &request.remote_path)
-                                        .await
-                                        .ok()
-                                        .flatten()
+                                        .flatten(),
                                 };
                                 (src, dst)
                             }
                             TransferDirection::Download => {
-                                let src = if let Some(sftp_session) = &conn.sftp {
-                                    sftp::stat_entry(sftp_session, &request.remote_path)
+                                let src = match &conn {
+                                    ActiveSession::Ssh(ssh_conn) => {
+                                        if let Some(sftp_session) = &ssh_conn.sftp {
+                                            sftp::stat_entry(sftp_session, &request.remote_path)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                        } else {
+                                            scp::exec_stat_entry(ssh_conn, &request.remote_path)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                        }
+                                    }
+                                    ActiveSession::Ftp(ftp_conn) => ftp_conn
+                                        .stat_entry(&request.remote_path)
                                         .await
                                         .ok()
-                                        .flatten()
-                                } else {
-                                    scp::exec_stat_entry(&conn, &request.remote_path)
-                                        .await
-                                        .ok()
-                                        .flatten()
+                                        .flatten(),
                                 };
                                 let dst = local_fs::stat_entry(&request.local_path)
                                     .await
@@ -789,7 +855,7 @@ async fn execute_transfer(
                                     src.modified_ms,
                                     dst.size,
                                     dst.modified_ms,
-                                    conn.protocol == Protocol::Sftp,
+                                    matches!(conn.protocol(), Protocol::Sftp | Protocol::Ftp | Protocol::Ftps),
                                 );
                                 match action {
                                     ConflictAction::Skip => {
@@ -849,9 +915,11 @@ async fn execute_transfer(
                     );
                 };
 
-                match (conn.protocol, request.direction) {
-                    (Protocol::Sftp, TransferDirection::Upload) => {
-                        let sftp_session = conn.sftp.as_ref().ok_or_else(|| {
+                match (&conn, request.direction) {
+                    (ActiveSession::Ssh(ssh_conn), TransferDirection::Upload)
+                        if ssh_conn.protocol == Protocol::Sftp =>
+                    {
+                        let sftp_session = ssh_conn.sftp.as_ref().ok_or_else(|| {
                             AppError::Sftp("SFTP subsystem is not initialized".into())
                         })?;
                         sftp_resume::upload_file_with_options(
@@ -864,8 +932,10 @@ async fn execute_transfer(
                         )
                         .await
                     }
-                    (Protocol::Sftp, TransferDirection::Download) => {
-                        let sftp_session = conn.sftp.as_ref().ok_or_else(|| {
+                    (ActiveSession::Ssh(ssh_conn), TransferDirection::Download)
+                        if ssh_conn.protocol == Protocol::Sftp =>
+                    {
+                        let sftp_session = ssh_conn.sftp.as_ref().ok_or_else(|| {
                             AppError::Sftp("SFTP subsystem is not initialized".into())
                         })?;
                         sftp_resume::download_file_with_options(
@@ -878,9 +948,9 @@ async fn execute_transfer(
                         )
                         .await
                     }
-                    (Protocol::Scp | Protocol::Ssh, TransferDirection::Upload) => {
+                    (ActiveSession::Ssh(ssh_conn), TransferDirection::Upload) => {
                         scp::upload_file_cancellable(
-                            &conn,
+                            ssh_conn,
                             &request.local_path,
                             &request.remote_path,
                             Some(cancel_token.as_ref()),
@@ -888,15 +958,37 @@ async fn execute_transfer(
                         )
                         .await
                     }
-                    (Protocol::Scp | Protocol::Ssh, TransferDirection::Download) => {
+                    (ActiveSession::Ssh(ssh_conn), TransferDirection::Download) => {
                         scp::download_file_cancellable(
-                            &conn,
+                            ssh_conn,
                             &request.remote_path,
                             &request.local_path,
                             Some(cancel_token.as_ref()),
                             &mut on_progress,
                         )
                         .await
+                    }
+                    (ActiveSession::Ftp(ftp_conn), TransferDirection::Upload) => {
+                        ftp_conn
+                            .upload_file_cancellable(
+                                &request.local_path,
+                                &request.remote_path,
+                                effective_offset,
+                                Some(cancel_token.as_ref()),
+                                &mut on_progress,
+                            )
+                            .await
+                    }
+                    (ActiveSession::Ftp(ftp_conn), TransferDirection::Download) => {
+                        ftp_conn
+                            .download_file_cancellable(
+                                &request.remote_path,
+                                &request.local_path,
+                                effective_offset,
+                                Some(cancel_token.as_ref()),
+                                &mut on_progress,
+                            )
+                            .await
                     }
                 }
             }
@@ -1009,7 +1101,7 @@ async fn execute_transfer(
                                         break;
                                     }
                                     let target_remote = join_remote(&request.remote_path, &rel_path);
-                                    let conn_clone = Arc::clone(&conn);
+                                    let conn_clone = conn.clone();
                                     let limiter_clone = Arc::clone(&limiter);
                                     let app_clone = app.clone();
                                     let id_clone = transfer_id.clone();
@@ -1082,9 +1174,11 @@ async fn execute_transfer(
                                             }
                                         };
 
-                                        let written = match conn_clone.protocol {
-                                            Protocol::Sftp => {
-                                                if let Some(sftp_session) = &conn_clone.sftp {
+                                        let written = match &conn_clone {
+                                            ActiveSession::Ssh(ssh_conn)
+                                                if ssh_conn.protocol == Protocol::Sftp =>
+                                            {
+                                                if let Some(sftp_session) = &ssh_conn.sftp {
                                                     sftp_resume::upload_file_with_options(
                                                         sftp_session,
                                                         &abs_local,
@@ -1100,15 +1194,26 @@ async fn execute_transfer(
                                                     ));
                                                 }
                                             }
-                                            Protocol::Scp | Protocol::Ssh => {
+                                            ActiveSession::Ssh(ssh_conn) => {
                                                 scp::upload_file_cancellable(
-                                                    &conn_clone,
+                                                    ssh_conn,
                                                     &abs_local,
                                                     &target_remote,
                                                     Some(cancel_clone.as_ref()),
                                                     &mut on_file_progress,
                                                 )
                                                 .await?
+                                            }
+                                            ActiveSession::Ftp(ftp_conn) => {
+                                                ftp_conn
+                                                    .upload_file_cancellable(
+                                                        &abs_local,
+                                                        &target_remote,
+                                                        0,
+                                                        Some(cancel_clone.as_ref()),
+                                                        &mut on_file_progress,
+                                                    )
+                                                    .await?
                                             }
                                         };
 
@@ -1311,7 +1416,7 @@ async fn execute_transfer(
                                         if cancel_token.load(Ordering::Acquire) {
                                             break;
                                         }
-                                        let conn_clone = Arc::clone(&conn);
+                                        let conn_clone = conn.clone();
                                         let limiter_clone = Arc::clone(&limiter);
                                         let app_clone = app.clone();
                                         let id_clone = transfer_id.clone();
@@ -1388,9 +1493,11 @@ async fn execute_transfer(
                                                     }
                                                 };
 
-                                            let written = match conn_clone.protocol {
-                                                Protocol::Sftp => {
-                                                    if let Some(sftp_session) = &conn_clone.sftp {
+                                            let written = match &conn_clone {
+                                                ActiveSession::Ssh(ssh_conn)
+                                                    if ssh_conn.protocol == Protocol::Sftp =>
+                                                {
+                                                    if let Some(sftp_session) = &ssh_conn.sftp {
                                                         sftp_resume::download_file_with_options(
                                                             sftp_session,
                                                             &abs_remote,
@@ -1406,15 +1513,26 @@ async fn execute_transfer(
                                                         ));
                                                     }
                                                 }
-                                                Protocol::Scp | Protocol::Ssh => {
+                                                ActiveSession::Ssh(ssh_conn) => {
                                                     scp::download_file_cancellable(
-                                                        &conn_clone,
+                                                        ssh_conn,
                                                         &abs_remote,
                                                         &target_local,
                                                         Some(cancel_clone.as_ref()),
                                                         &mut on_file_progress,
                                                     )
                                                     .await?
+                                                }
+                                                ActiveSession::Ftp(ftp_conn) => {
+                                                    ftp_conn
+                                                        .download_file_cancellable(
+                                                            &abs_remote,
+                                                            &target_local,
+                                                            0,
+                                                            Some(cancel_clone.as_ref()),
+                                                            &mut on_file_progress,
+                                                        )
+                                                        .await?
                                                 }
                                             };
 
@@ -1513,7 +1631,7 @@ async fn execute_transfer(
                 id: transfer_id.clone(),
                 session_id: Some(session_id),
                 direction: request.direction,
-                protocol: conn.protocol,
+                protocol: conn.protocol(),
                 local_path: request.local_path,
                 remote_path: request.remote_path,
                 is_dir: request.is_dir,
@@ -1537,7 +1655,7 @@ async fn execute_transfer(
                     id: transfer_id.clone(),
                     session_id: Some(session_id),
                     direction: request.direction,
-                    protocol: conn.protocol,
+                    protocol: conn.protocol(),
                     local_path: request.local_path,
                     remote_path: request.remote_path,
                     is_dir: request.is_dir,
@@ -1560,7 +1678,7 @@ async fn execute_transfer(
                 id: transfer_id.clone(),
                 session_id: Some(session_id),
                 direction: request.direction,
-                protocol: conn.protocol,
+                protocol: conn.protocol(),
                 local_path: request.local_path,
                 remote_path: request.remote_path,
                 is_dir: request.is_dir,
@@ -1572,7 +1690,7 @@ async fn execute_transfer(
                 speed_bytes_per_sec: 0.0,
                 eta_secs: None,
                 can_resume: can_resume_transfer(
-                    conn.protocol,
+                    conn.protocol(),
                     request.is_dir,
                     last_emit_bytes,
                     last_total,
@@ -1587,7 +1705,7 @@ async fn execute_transfer(
                 id: transfer_id.clone(),
                 session_id: Some(session_id),
                 direction: request.direction,
-                protocol: conn.protocol,
+                protocol: conn.protocol(),
                 local_path: request.local_path,
                 remote_path: request.remote_path,
                 is_dir: request.is_dir,
@@ -1599,7 +1717,7 @@ async fn execute_transfer(
                 speed_bytes_per_sec: 0.0,
                 eta_secs: None,
                 can_resume: can_resume_transfer(
-                    conn.protocol,
+                    conn.protocol(),
                     request.is_dir,
                     last_emit_bytes,
                     last_total,
@@ -1761,11 +1879,15 @@ pub async fn connect_profile(
 
     let auth = match stored.auth_type {
         SavedAuthType::Password => {
-            let password = resolved_secret
-                .ok_or_else(|| AppError::InvalidInput("Password is required to connect".into()))?;
-            AuthMethod::Password {
-                password: (*password).clone(),
-            }
+            let password = if matches!(stored.protocol, Protocol::Ftp | Protocol::Ftps) {
+                resolved_secret.map(|s| (*s).clone()).unwrap_or_default()
+            } else {
+                (*resolved_secret.ok_or_else(|| {
+                    AppError::InvalidInput("Password is required to connect".into())
+                })?)
+                .clone()
+            };
+            AuthMethod::Password { password }
         }
         SavedAuthType::PrivateKey => AuthMethod::PrivateKey {
             key_path: stored.key_path.clone().unwrap_or_default(),
@@ -1784,6 +1906,28 @@ pub async fn connect_profile(
         strict_host_key_checking: stored.strict_host_key_checking,
     };
 
+    if matches!(config.protocol, Protocol::Ftp | Protocol::Ftps) {
+        let (conn, initial_remote_path) = ftp::connect_ftp(&config).await?;
+        let info = SessionInfo {
+            session_id: conn.session_id.clone(),
+            host: conn.host.clone(),
+            port: conn.port,
+            username: conn.username.clone(),
+            protocol: conn.protocol,
+            initial_remote_path,
+        };
+        state.insert_session(ActiveSession::Ftp(Arc::new(conn))).await;
+
+        {
+            let _guard = state.profiles_lock.lock().await;
+            if let Ok(path) = resolve_profiles_path(&app) {
+                let _ = profiles::mark_last_connected(&path, &profile_id);
+            }
+        }
+
+        return Ok(ConnectOutcome::Connected { session: info });
+    }
+
     match ssh::connect_ssh(&config).await? {
         ConnectSshResult::HostKeyPrompt(prompt) => Ok(ConnectOutcome::HostKeyPrompt { prompt }),
         ConnectSshResult::Connected(conn, initial_remote_path) => {
@@ -1796,7 +1940,7 @@ pub async fn connect_profile(
                 initial_remote_path,
             };
 
-            state.insert_session(Arc::new(conn)).await;
+            state.insert_session(ActiveSession::Ssh(Arc::new(conn))).await;
 
             // Best-effort update of last_connected_ms.
             {
@@ -1836,7 +1980,10 @@ pub async fn chmod_remote_entry(
 ) -> Result<(), AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
     let mode = tools::parse_octal_mode(&mode_octal)?;
-    tools::chmod_entry(&conn, &path, mode, recursive).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => tools::chmod_entry(ssh_conn, &path, mode, recursive).await,
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.chmod_entry(&path, mode, recursive).await,
+    }
 }
 
 #[tauri::command]
@@ -1851,7 +1998,10 @@ pub async fn preview_remote_file(
     state: State<'_, AppState>,
 ) -> Result<FilePreview, AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    tools::preview_remote_file(&conn, &path).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => tools::preview_remote_file(ssh_conn, &path).await,
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.preview_file(&path).await,
+    }
 }
 
 #[tauri::command]
@@ -1864,7 +2014,8 @@ pub async fn compress_remote_entries(
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    tools::compress_remote_entries(&conn, &base_dir, &names, &archive_name, &format).await
+    let ssh_conn = conn.as_ssh()?;
+    tools::compress_remote_entries(ssh_conn, &base_dir, &names, &archive_name, &format).await
 }
 
 #[tauri::command]
@@ -1875,7 +2026,8 @@ pub async fn extract_remote_archive(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    tools::extract_remote_archive(&conn, &archive_path, &dest_dir).await
+    let ssh_conn = conn.as_ssh()?;
+    tools::extract_remote_archive(ssh_conn, &archive_path, &dest_dir).await
 }
 
 #[tauri::command]
@@ -1888,9 +2040,10 @@ pub async fn open_terminal(
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
+    let ssh_conn = conn.as_ssh()?;
     state
         .terminals
-        .open_terminal(app, &conn, cols, rows, initial_dir.as_deref())
+        .open_terminal(app, ssh_conn, cols, rows, initial_dir.as_deref())
         .await
 }
 
@@ -2069,10 +2222,15 @@ pub async fn create_remote_dir(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    if let Some(sftp_session) = &conn.sftp {
-        sftp::create_dir(sftp_session, &path).await
-    } else {
-        scp::exec_create_dir(&conn, &path).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::create_dir(sftp_session, &path).await
+            } else {
+                scp::exec_create_dir(ssh_conn, &path).await
+            }
+        }
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.create_dir(&path).await,
     }
 }
 
@@ -2084,10 +2242,15 @@ pub async fn rename_remote_entry(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     let conn = state.resolve_connection(session_id.as_deref()).await?;
-    if let Some(sftp_session) = &conn.sftp {
-        sftp::rename_entry(sftp_session, &from, &to).await
-    } else {
-        scp::exec_rename_entry(&conn, &from, &to).await
+    match &conn {
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::rename_entry(sftp_session, &from, &to).await
+            } else {
+                scp::exec_rename_entry(ssh_conn, &from, &to).await
+            }
+        }
+        ActiveSession::Ftp(ftp_conn) => ftp_conn.rename_entry(&from, &to).await,
     }
 }
 
@@ -2115,59 +2278,68 @@ pub async fn delete_remote_entries(
         target_label.clone(),
     );
 
-    let result = if let Some(sftp_session) = &conn.sftp {
-        sftp::delete_entries(
-            Arc::clone(sftp_session),
-            &targets,
-            Arc::clone(&state.transfer_limiter),
-            emit,
-        )
-        .await
-    } else {
-        let total = targets.len() as u32;
-        let deleted = Arc::new(AtomicU32::new(0));
-        let emit_arc = Arc::new(emit);
-        emit_arc(DeletePhase::Deleting, 0, total, None);
-
-        let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
-        for target in targets {
-            let conn_clone = Arc::clone(&conn);
-            let limiter_clone = Arc::clone(&state.transfer_limiter);
-            let emit_clone = Arc::clone(&emit_arc);
-            let deleted_clone = Arc::clone(&deleted);
-
-            join_set.spawn(async move {
-                let _permit = limiter_clone.acquire().await;
-                scp::exec_delete_entry(&conn_clone, &target.path, target.is_dir).await?;
-                let done = deleted_clone.fetch_add(1, Ordering::Relaxed) + 1;
-                emit_clone(DeletePhase::Deleting, done, total, Some(target.path));
-                Ok(())
-            });
+    let result = match &conn {
+        ActiveSession::Ftp(ftp_conn) => {
+            ftp_conn
+                .delete_entries(&targets, Arc::clone(&state.transfer_limiter), emit)
+                .await
         }
+        ActiveSession::Ssh(ssh_conn) => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
+                sftp::delete_entries(
+                    Arc::clone(sftp_session),
+                    &targets,
+                    Arc::clone(&state.transfer_limiter),
+                    emit,
+                )
+                .await
+            } else {
+                let total = targets.len() as u32;
+                let deleted = Arc::new(AtomicU32::new(0));
+                let emit_arc = Arc::new(emit);
+                emit_arc(DeletePhase::Deleting, 0, total, None);
 
-        let mut batch_res: Result<(), AppError> = Ok(());
-        while let Some(res) = join_set.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    join_set.abort_all();
-                    batch_res = Err(e);
-                    break;
+                let mut join_set: JoinSet<Result<(), AppError>> = JoinSet::new();
+                for target in targets {
+                    let conn_clone = Arc::clone(ssh_conn);
+                    let limiter_clone = Arc::clone(&state.transfer_limiter);
+                    let emit_clone = Arc::clone(&emit_arc);
+                    let deleted_clone = Arc::clone(&deleted);
+
+                    join_set.spawn(async move {
+                        let _permit = limiter_clone.acquire().await;
+                        scp::exec_delete_entry(&conn_clone, &target.path, target.is_dir).await?;
+                        let done = deleted_clone.fetch_add(1, Ordering::Relaxed) + 1;
+                        emit_clone(DeletePhase::Deleting, done, total, Some(target.path));
+                        Ok(())
+                    });
                 }
-                Err(join_err) if !join_err.is_cancelled() => {
-                    join_set.abort_all();
-                    batch_res = Err(AppError::Scp(format!(
-                        "Remote deletion task panicked: {join_err}"
-                    )));
-                    break;
+
+                let mut batch_res: Result<(), AppError> = Ok(());
+                while let Some(res) = join_set.join_next().await {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            join_set.abort_all();
+                            batch_res = Err(e);
+                            break;
+                        }
+                        Err(join_err) if !join_err.is_cancelled() => {
+                            join_set.abort_all();
+                            batch_res = Err(AppError::Scp(format!(
+                                "Remote deletion task panicked: {join_err}"
+                            )));
+                            break;
+                        }
+                        Err(_) => {}
+                    }
                 }
-                Err(_) => {}
+                if batch_res.is_ok() {
+                    emit_arc(DeletePhase::Completed, total, total, None);
+                }
+                batch_res
             }
         }
-        if batch_res.is_ok() {
-            emit_arc(DeletePhase::Completed, total, total, None);
-        }
-        batch_res
     };
 
     if let Err(ref err) = result {
@@ -2234,16 +2406,21 @@ pub async fn open_remote_file_for_edit(
     let local_temp_path = temp_dir.join(&file_name);
     let local_temp_str = local_temp_path.to_string_lossy().into_owned();
 
-    let dl_result = match conn.protocol {
-        Protocol::Sftp => {
-            if let Some(sftp_session) = &conn.sftp {
+    let dl_result = match &conn {
+        ActiveSession::Ssh(ssh_conn) if ssh_conn.protocol == Protocol::Sftp => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
                 sftp::download_file(sftp_session, &remote_path, &local_temp_str, |_, _| {}).await
             } else {
                 Err(AppError::Sftp("SFTP subsystem is not initialized".into()))
             }
         }
-        Protocol::Scp | Protocol::Ssh => {
-            scp::download_file(&conn, &remote_path, &local_temp_str, |_, _| {}).await
+        ActiveSession::Ssh(ssh_conn) => {
+            scp::download_file(ssh_conn, &remote_path, &local_temp_str, |_, _| {}).await
+        }
+        ActiveSession::Ftp(ftp_conn) => {
+            ftp_conn
+                .download_file_cancellable(&remote_path, &local_temp_str, 0, None, |_, _| {})
+                .await
         }
     };
 
@@ -2277,7 +2454,7 @@ pub async fn open_remote_file_for_edit(
         remote_path,
         local_temp_path: local_temp_str,
         file_name,
-        session_id: conn.session_id.clone(),
+        session_id: conn.session_id().to_string(),
     };
 
     let last_synced_hash = Arc::new(Mutex::new(initial_hash));
@@ -2335,16 +2512,21 @@ pub async fn save_remote_edit(
 
     let (new_hash, _) = remote_edit::hash_file(Path::new(&local_temp_path)).await?;
 
-    let uploaded = match conn.protocol {
-        Protocol::Sftp => {
-            if let Some(sftp_session) = &conn.sftp {
+    let uploaded = match &conn {
+        ActiveSession::Ssh(ssh_conn) if ssh_conn.protocol == Protocol::Sftp => {
+            if let Some(sftp_session) = &ssh_conn.sftp {
                 sftp::upload_file(sftp_session, &local_temp_path, &remote_path, |_, _| {}).await?
             } else {
                 return Err(AppError::Sftp("SFTP subsystem is not initialized".into()));
             }
         }
-        Protocol::Scp | Protocol::Ssh => {
-            scp::upload_file(&conn, &local_temp_path, &remote_path, |_, _| {}).await?
+        ActiveSession::Ssh(ssh_conn) => {
+            scp::upload_file(ssh_conn, &local_temp_path, &remote_path, |_, _| {}).await?
+        }
+        ActiveSession::Ftp(ftp_conn) => {
+            ftp_conn
+                .upload_file_cancellable(&local_temp_path, &remote_path, 0, None, |_, _| {})
+                .await?
         }
     };
 

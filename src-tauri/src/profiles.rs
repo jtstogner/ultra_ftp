@@ -135,7 +135,14 @@ pub fn upsert_profile(
 ) -> Result<ConnectionProfile, AppError> {
     let name = input.name.trim().to_string();
     let host = input.host.trim().to_string();
-    let username = input.username.trim().to_string();
+    let username = {
+        let trimmed = input.username.trim();
+        if trimmed.is_empty() && matches!(input.protocol, Protocol::Ftp | Protocol::Ftps) {
+            "anonymous".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
 
     if name.is_empty() {
         return Err(AppError::InvalidInput("Profile name cannot be empty".into()));
@@ -586,6 +593,76 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].protocol, Protocol::Ssh);
         assert_eq!(loaded[0].name, "SSH Box");
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn saves_and_loads_ftp_protocol_profile() {
+        let path = temp_profiles_path();
+        let saved = upsert_profile(
+            &path,
+            SaveProfileInput {
+                id: None,
+                name: "Public FTP".into(),
+                group: Some("Legacy".into()),
+                host: "ftp.example.com".into(),
+                port: 21,
+                username: "   ".into(),
+                protocol: Protocol::Ftp,
+                auth_type: SavedAuthType::Password,
+                key_path: None,
+                proxy_jump: None,
+                default_remote_path: Some("/pub".into()),
+                default_local_path: None,
+                strict_host_key_checking: false,
+                secret_update: None,
+            },
+            &TEST_KEY,
+        )
+        .expect("ftp profile should save");
+
+        assert_eq!(saved.protocol, Protocol::Ftp);
+        assert_eq!(saved.username, "anonymous");
+        let loaded = load_profiles_from(&path).expect("profiles should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].protocol, Protocol::Ftp);
+        assert_eq!(loaded[0].username, "anonymous");
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn saves_and_loads_ftps_protocol_profile() {
+        let path = temp_profiles_path();
+        let saved = upsert_profile(
+            &path,
+            SaveProfileInput {
+                id: None,
+                name: "Secure FTPS".into(),
+                group: Some("Servers".into()),
+                host: "ftps.example.com".into(),
+                port: 990,
+                username: "   ".into(),
+                protocol: Protocol::Ftps,
+                auth_type: SavedAuthType::Password,
+                key_path: None,
+                proxy_jump: None,
+                default_remote_path: Some("/".into()),
+                default_local_path: None,
+                strict_host_key_checking: false,
+                secret_update: None,
+            },
+            &TEST_KEY,
+        )
+        .expect("ftps profile should save");
+
+        assert_eq!(saved.protocol, Protocol::Ftps);
+        assert_eq!(saved.username, "anonymous");
+        let loaded = load_profiles_from(&path).expect("profiles should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].protocol, Protocol::Ftps);
+        assert_eq!(loaded[0].port, 990);
 
         cleanup(&path);
     }

@@ -1,4 +1,4 @@
-export type Protocol = "sftp" | "scp" | "ssh";
+export type Protocol = "sftp" | "scp" | "ssh" | "ftp" | "ftps";
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -196,6 +196,7 @@ export interface AppSettings {
   defaultEditor: string | null;
   maxConcurrentTransfers: number;
   defaultConflictPolicy: ConflictPolicy;
+  soundEnabled: boolean;
 }
 
 export interface TerminalDataEvent {

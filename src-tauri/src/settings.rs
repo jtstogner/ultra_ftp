@@ -40,6 +40,7 @@ pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSettin
             settings.max_concurrent_transfers,
         ),
         default_conflict_policy: settings.default_conflict_policy,
+        sound_enabled: settings.sound_enabled,
     };
 
     let json = serde_json::to_string_pretty(&normalized)
@@ -68,6 +69,7 @@ mod tests {
             initial.max_concurrent_transfers,
             transfer_limiter::DEFAULT_MAX_CONCURRENT_TRANSFERS
         );
+        assert!(initial.sound_enabled);
 
         let saved = save_settings_to(
             &path,
@@ -75,6 +77,7 @@ mod tests {
                 default_editor: Some("  code --reuse-window  ".into()),
                 max_concurrent_transfers: 8,
                 default_conflict_policy: crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent,
+                sound_enabled: false,
             },
         )
         .unwrap();
@@ -84,6 +87,7 @@ mod tests {
             saved.default_conflict_policy,
             crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent
         );
+        assert!(!saved.sound_enabled);
 
         let loaded = load_settings_from(&path).unwrap();
         assert_eq!(loaded.default_editor.as_deref(), Some("code --reuse-window"));
@@ -92,6 +96,7 @@ mod tests {
             loaded.default_conflict_policy,
             crate::transfer_control::ConflictPolicy::OverwriteNewerOrDifferent
         );
+        assert!(!loaded.sound_enabled);
 
         let clamped_low = save_settings_to(
             &path,
@@ -99,6 +104,7 @@ mod tests {
                 default_editor: Some("   ".into()),
                 max_concurrent_transfers: 0,
                 default_conflict_policy: crate::transfer_control::ConflictPolicy::Ask,
+                sound_enabled: true,
             },
         )
         .unwrap();
@@ -114,6 +120,7 @@ mod tests {
                 default_editor: None,
                 max_concurrent_transfers: 99,
                 default_conflict_policy: crate::transfer_control::ConflictPolicy::Skip,
+                sound_enabled: true,
             },
         )
         .unwrap();

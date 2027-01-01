@@ -9,6 +9,8 @@ pub enum Protocol {
     Sftp,
     Scp,
     Ssh,
+    Ftp,
+    Ftps,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +235,10 @@ fn default_max_concurrent_transfers() -> u32 {
     crate::transfer_limiter::DEFAULT_MAX_CONCURRENT_TRANSFERS
 }
 
+fn default_sound_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -241,6 +247,8 @@ pub struct AppSettings {
     pub max_concurrent_transfers: u32,
     #[serde(default)]
     pub default_conflict_policy: ConflictPolicy,
+    #[serde(default = "default_sound_enabled")]
+    pub sound_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -249,6 +257,7 @@ impl Default for AppSettings {
             default_editor: None,
             max_concurrent_transfers: default_max_concurrent_transfers(),
             default_conflict_policy: ConflictPolicy::Ask,
+            sound_enabled: true,
         }
     }
 }

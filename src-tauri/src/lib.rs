@@ -1,5 +1,6 @@
 mod commands;
 mod error;
+mod ftp;
 mod local_fs;
 mod models;
 mod profiles;

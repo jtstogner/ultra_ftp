@@ -106,6 +106,7 @@ import { useTheme } from "./hooks/useTheme";
 import { compareDirectories } from "./utils/dirCompare";
 import { pruneSelectedPaths, reconcileFileEntries } from "./utils/fileEntries";
 import { getBaseName, getParentPath, isMacOS, isWindows, joinPath } from "./utils/paths";
+import { playSound, setSoundsEnabled } from "./utils/sounds";
 import type {
   AppSettings,
   ConflictPolicy,
@@ -347,8 +348,19 @@ export default function App() {
     defaultEditor: null,
     maxConcurrentTransfers: 4,
     defaultConflictPolicy: "ask",
+    soundEnabled: true,
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  useEffect(() => {
+    setSoundsEnabled(settings.soundEnabled ?? true);
+  }, [settings.soundEnabled]);
+
+  useEffect(() => {
+    if (connError) {
+      playSound("error");
+    }
+  }, [connError]);
 
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
   const [managerOpen, setManagerOpen] = useState(false);
@@ -775,6 +787,11 @@ export default function App() {
 
     const unlistenProgressPromise = onTransferProgress((evt) => {
       pendingTransfers.set(evt.id, evt);
+      if (evt.status === "completed") {
+        playSound("transferComplete");
+      } else if (evt.status === "failed") {
+        playSound("error");
+      }
       if (
         evt.status === "completed" ||
         evt.status === "failed" ||
@@ -788,6 +805,7 @@ export default function App() {
     });
 
     const unlistenEditPromise = onRemoteEditChanged((evt) => {
+      playSound("alert");
       setPendingEditPrompts((prev) => {
         const exists = prev.some((p) => p.editId === evt.editId);
         if (exists) {
@@ -838,6 +856,9 @@ export default function App() {
 
     const unlistenDeletePromise = onDeleteProgress((evt) => {
       pendingDeletes.set(evt.id, evt);
+      if (evt.phase === "failed") {
+        playSound("error");
+      }
       if (evt.phase === "completed" || evt.phase === "failed") {
         flushDeletes();
       } else if (deleteFlushTimer === null) {
@@ -948,6 +969,7 @@ export default function App() {
       try {
         const outcome = await connect(config);
         if (outcome.status === "hostKeyPrompt") {
+          playSound("alert");
           updateTab(tabId, (t) => ({ ...t, status: "disconnected" }));
           setHostKeyError(null);
           setHostKeyPrompt({
@@ -957,6 +979,7 @@ export default function App() {
           return;
         }
         const info = outcome.session;
+        playSound("connect");
         updateTab(tabId, (t) => ({
           ...t,
           session: info,
@@ -1002,6 +1025,7 @@ export default function App() {
       try {
         const outcome = await connectProfile(profile.id, secretOverride);
         if (outcome.status === "hostKeyPrompt") {
+          playSound("alert");
           updateTab(tabId, (t) => ({ ...t, status: "disconnected" }));
           setManagerOpen(false);
           setManagerDraft(null);
@@ -1014,6 +1038,7 @@ export default function App() {
         }
 
         const info = outcome.session;
+        playSound("connect");
         updateTab(tabId, (t) => ({
           ...t,
           session: info,
@@ -1059,6 +1084,7 @@ export default function App() {
         }
       } catch (err) {
         const msg = String(err);
+        playSound("error");
         updateTab(tabId, (t) => ({ ...t, status: "error", remoteError: msg }));
         throw err;
       } finally {
@@ -1079,6 +1105,7 @@ export default function App() {
         await retry();
       }
     } catch (err) {
+      playSound("error");
       setHostKeyError(String(err));
     } finally {
       setHostKeySaving(false);
@@ -1106,6 +1133,7 @@ export default function App() {
     } finally {
       if (currentSession) {
         const sid = currentSession.sessionId;
+        playSound("disconnect");
         setRemoteEdits((prev) => prev.filter((e) => e.sessionId !== sid));
         setPendingEditPrompts((prev) => prev.filter((p) => p.sessionId !== sid));
       }
@@ -1140,6 +1168,7 @@ export default function App() {
 
     if (target.session) {
       const sid = target.session.sessionId;
+      playSound("disconnect");
       disconnect(sid).catch(() => {});
       setRemoteEdits((prev) => prev.filter((e) => e.sessionId !== sid));
       setPendingEditPrompts((prev) => prev.filter((p) => p.sessionId !== sid));
@@ -1251,6 +1280,7 @@ export default function App() {
   }, []);
 
   const promptConflict = useCallback((info: ConflictInfo) => {
+    playSound("alert");
     return new Promise<{ action: ConflictAction; applyToAll: boolean } | null>(
       (resolve) => {
         conflictResolverRef.current = resolve;
@@ -1348,7 +1378,9 @@ export default function App() {
           chosen = applyAllAction;
         } else {
           const supportsResume =
-            currentSession.protocol === "sftp" &&
+            (currentSession.protocol === "sftp" ||
+              currentSession.protocol === "ftp" ||
+              currentSession.protocol === "ftps") &&
             destEntry.size > 0 &&
             destEntry.size < item.entry.size;
           const answer = await promptConflict({
@@ -1379,7 +1411,9 @@ export default function App() {
         }
         const canResumeThis =
           chosen === "resume" &&
-          currentSession.protocol === "sftp" &&
+          (currentSession.protocol === "sftp" ||
+            currentSession.protocol === "ftp" ||
+            currentSession.protocol === "ftps") &&
           destEntry.size > 0 &&
           destEntry.size < item.entry.size;
         resolved.push({
@@ -1438,7 +1472,11 @@ export default function App() {
           transferredBytes: 0,
           speedBytesPerSec: 0,
           etaSecs: null,
-          canResume: currentSession.protocol === "sftp" && !entry.isDir,
+          canResume:
+            (currentSession.protocol === "sftp" ||
+              currentSession.protocol === "ftp" ||
+              currentSession.protocol === "ftps") &&
+            !entry.isDir,
           filesTotal: entry.isDir ? 0 : null,
           filesCompleted: entry.isDir ? 0 : null,
           currentFile: "Preparing transfer…",
@@ -1526,7 +1564,11 @@ export default function App() {
           transferredBytes: 0,
           speedBytesPerSec: 0,
           etaSecs: null,
-          canResume: currentSession.protocol === "sftp" && !entry.isDir,
+          canResume:
+            (currentSession.protocol === "sftp" ||
+              currentSession.protocol === "ftp" ||
+              currentSession.protocol === "ftps") &&
+            !entry.isDir,
           filesTotal: entry.isDir ? 0 : null,
           filesCompleted: entry.isDir ? 0 : null,
           currentFile: "Preparing transfer…",
@@ -2170,7 +2212,12 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const inXterm = Boolean(target?.classList?.contains("xterm-helper-textarea"));
       if (!inXterm && isEditableElement(target)) return;
-      if (!sessionRef.current) return;
+      if (
+        !sessionRef.current ||
+        sessionRef.current.protocol === "ftp" ||
+        sessionRef.current.protocol === "ftps"
+      )
+        return;
 
       e.preventDefault();
       void handleToggleTerminal();
@@ -2669,9 +2716,21 @@ export default function App() {
           onEditRemoteFile={handleEditRemoteFile}
           onQuickPreview={handleRemoteQuickPreview}
           onRequestPermissions={handleRequestPermissions}
-          onRequestCompress={handleRequestCompress}
-          onRequestExtract={handleRequestExtract}
-          onOpenTerminalHere={handleOpenTerminalHere}
+          onRequestCompress={
+            session?.protocol === "ftp" || session?.protocol === "ftps"
+              ? undefined
+              : handleRequestCompress
+          }
+          onRequestExtract={
+            session?.protocol === "ftp" || session?.protocol === "ftps"
+              ? undefined
+              : handleRequestExtract
+          }
+          onOpenTerminalHere={
+            session?.protocol === "ftp" || session?.protocol === "ftps"
+              ? undefined
+              : handleOpenTerminalHere
+          }
           terminalOpen={Boolean(activeTab?.terminalOpen)}
           onOpenContextMenu={openContextMenu}
           onRequestNewFolder={handleRequestRemoteNewFolder}
